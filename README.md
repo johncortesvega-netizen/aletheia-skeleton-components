@@ -13,6 +13,13 @@ Human decides. Machine checks. Mirror, not a throne. Pattern, not proof.
 - `triage.py` — Risk Triage that routes, never adjudicates
 - `recovery.py` — Recovery Fork: Normal / Heavily Corrupted / Unrecoverable / Ambiguous Parity
 
+- `owner_override.py` — only owner, logged before -> after
+- `hysteresis.py` — transfer delay, cancel during hold
+- `audit_clocks.py` — Reflex / Rhythm / Horizon
+- `fourth_wall.py` — probe with nothing of value, signal is not verdict
+- `chronos.py` — independent clocks, preserve disagreement
+- `floor_scaling.py` — protection scales with consequence, M-of-N
+
 ## Invariants
 NEVER ZERO WATCHERS. Never rebuild from what took it. Triage routes, never adjudicates.
 Anchor immutable, description separate. Contradiction preserved, failed read remains evidence.

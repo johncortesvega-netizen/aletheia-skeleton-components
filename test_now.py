@@ -10,3 +10,21 @@ def test_all():
     assert classify(0,conflicting=True)=="AMBIGUOUS_PARITY"
     print("ALL NOW TESTS PASS")
 if __name__=="__main__": test_all()
+
+def test_modules():
+    from owner_override import OwnerOverride
+    from hysteresis import Transfer
+    from audit_clocks import due
+    from fourth_wall import probe, interpret
+    from chronos import compare
+    from floor_scaling import required
+    o=OwnerOverride("johnny"); assert o.override("johnny","transfer","incident","locked","executed")["after"]=="executed"
+    try: o.override("mallory","x","y","a","b"); assert False
+    except PermissionError: pass
+    t=Transfer(delay_seconds=10); t.initiate("payload"); assert t.execute(now=t.pending["at"]+5)=="STILL_HOLDING"
+    assert t.execute(now=t.pending["at"]+11)[0]=="EFFECTIVE"
+    assert due("RHYTHM",0,90000) and not due("HORIZON",0,90000)
+    assert probe("x")["value_sent"] is None and interpret(["ping"])["verdict"] is None
+    assert compare({"a":100.0,"b":100.2})["anomaly"] is False
+    assert required(50)==(1,1,"basic approval") and required(200_000_000)[0]==3
+    print("ALL MODULE TESTS PASS")

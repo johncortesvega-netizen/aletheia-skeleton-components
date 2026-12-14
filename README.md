@@ -1,4 +1,4 @@
-# Aletheia NOW Layer
+# ALETHEIA SKELETON COMPONENTS
 
 The buildable-today layer of the Trillion Dollar Blueprint / Master Architecture.
 No new math needed. The spine.

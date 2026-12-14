@@ -1,4 +1,4 @@
-# Aletheia NOW — Module Roadmap
+# ALETHEIA SKELETON COMPONENTS — Module Roadmap
 ## Done (25)
 baseline, provenance, echo_well, receipts, triage, recovery, owner_override,
 hysteresis, audit_clocks, fourth_wall, chronos, floor_scaling,

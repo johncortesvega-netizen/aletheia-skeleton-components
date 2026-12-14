@@ -1,0 +1,24 @@
+# Aletheia NOW Layer
+
+The buildable-today layer of the Trillion Dollar Blueprint / Master Architecture.
+No new math needed. The spine.
+
+Human decides. Machine checks. Mirror, not a throne. Pattern, not proof.
+
+## Modules
+- `baseline.py` — Versioned Baseline + Rule Registry
+- `provenance.py` — Provenance Graph + Dependency Receipt
+- `echo_well.py` — Append-only quarantine sink (no execution, no steering, no return)
+- `receipts.py` — Hash-chained receipt ledger (SHA-256, append-only)
+- `triage.py` — Risk Triage that routes, never adjudicates
+- `recovery.py` — Recovery Fork: Normal / Heavily Corrupted / Unrecoverable / Ambiguous Parity
+
+## Invariants
+NEVER ZERO WATCHERS. Never rebuild from what took it. Triage routes, never adjudicates.
+Anchor immutable, description separate. Contradiction preserved, failed read remains evidence.
+Echo Well: no execution, no steering, no return.
+
+Canon vs Proposal: proposals are never locked as canon. Numbers are illustrative and deployment-tunable.
+No second source for operational effectiveness. Concept architecture, not validated hardware.
+
+Full record: https://johnsimplified.nl/links--downloads

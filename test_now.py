@@ -28,3 +28,13 @@ def test_modules():
     assert compare({"a":100.0,"b":100.2})["anomaly"] is False
     assert required(50)==(1,1,"basic approval") and required(200_000_000)[0]==3
     print("ALL MODULE TESTS PASS")
+
+def test_more():
+    from fata_morgana import Hull
+    from esi import ESI
+    from random_truth import sample
+    h=Hull("hostA"); h.trigger(); r=h.frogleap("hostB")
+    assert r["contents_transferred"] is False and len(h.watchers)==2
+    e=ESI(10); assert e.learn(8)=="ROLLBACK"; assert e.learn(12)=="KEPT"
+    assert sample(list(range(100)),5,42)==sample(list(range(100)),5,42)
+    print("MORE MODULE TESTS PASS")

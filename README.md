@@ -20,6 +20,10 @@ Human decides. Machine checks. Mirror, not a throne. Pattern, not proof.
 - `chronos.py` — independent clocks, preserve disagreement
 - `floor_scaling.py` — protection scales with consequence, M-of-N
 
+- `fata_morgana.py` — readable is not resident, Frogleap, never zero watchers
+- `esi.py` — Elephant loop: freeze, learn from outside, roll back if worse
+- `random_truth.py` — bounded random checks with custody seed
+
 ## Invariants
 NEVER ZERO WATCHERS. Never rebuild from what took it. Triage routes, never adjudicates.
 Anchor immutable, description separate. Contradiction preserved, failed read remains evidence.

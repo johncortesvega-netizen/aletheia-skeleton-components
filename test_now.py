@@ -38,3 +38,24 @@ def test_more():
     e=ESI(10); assert e.learn(8)=="ROLLBACK"; assert e.learn(12)=="KEPT"
     assert sample(list(range(100)),5,42)==sample(list(range(100)),5,42)
     print("MORE MODULE TESTS PASS")
+
+def test_next10():
+    from sensor_health import check
+    from friction_resolver import resolve
+    from formation_vector import vector
+    from depreciation_sensor import detect
+    from observation_awareness import map_exposure
+    from rebound_puzzle import challenge, solve
+    from fragment_container import Fragment
+    from science_tether import tether
+    from memory_decay import Memory
+    from claim_split import label
+    assert check(1,1)["match"]; assert resolve("a","b")["status"]=="ESCALATE"
+    assert vector(1,2,3,4,5)["resistance"]==5; assert detect(10,7)["weakened"]
+    assert map_exposure(["x"])["x"]["independent"]
+    c=challenge(1); assert solve(c,c)
+    f=Fragment("o"); assert f.handoff("d",True)=="CUSTODY_ACCEPTED"
+    assert tether("math")!=tether("logic")
+    m=Memory(); m.store("canon","x",1.0); m.decay(); assert "canon" in m.items
+    assert label("machine_checked")=="PROVEN"
+    print("NEXT 10 TESTS PASS")

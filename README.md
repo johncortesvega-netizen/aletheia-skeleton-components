@@ -24,6 +24,8 @@ Human decides. Machine checks. Mirror, not a throne. Pattern, not proof.
 - `esi.py` — Elephant loop: freeze, learn from outside, roll back if worse
 - `random_truth.py` — bounded random checks with custody seed
 
+- `sensor_health.py`, `friction_resolver.py`, `formation_vector.py`, `depreciation_sensor.py`, `observation_awareness.py`, `rebound_puzzle.py`, `fragment_container.py`, `science_tether.py`, `memory_decay.py`, `claim_split.py` — see ROADMAP.md
+
 ## Invariants
 NEVER ZERO WATCHERS. Never rebuild from what took it. Triage routes, never adjudicates.
 Anchor immutable, description separate. Contradiction preserved, failed read remains evidence.

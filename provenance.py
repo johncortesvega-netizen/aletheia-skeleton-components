@@ -82,7 +82,7 @@ class Provenance:
     def status(self, id_=None, claim_id=None):
         """Return "OK" or "PAUSE" for the recovery_gate seam.
 
-        recovery_gate.recover(...) requires provenance_status == "OK";
+        recovery_gate.gate(...) requires provenance_status == "OK";
         pass ``provenance_status=prov.status(claim_id)``. "OK" only when
         chain() verifies the full ancestry (present, acyclic, approved,
         not self-approved); missing/cycle/unapproved/self-approved is

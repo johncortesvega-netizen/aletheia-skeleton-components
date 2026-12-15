@@ -198,3 +198,128 @@ if __name__ == "__main__":
                                     seen_nonces=set()))
     print("replay:", verify_anchor(cp, "secret", "ledger-1",
                                     seen_nonces={"demo-nonce"}))
+
+
+
+class AnchorVerifier:
+    """Stateful anchor verifier pinning latest head / min_seq / seen nonces.
+
+    verify_anchor() alone is stateless: seq/nonce only stop rollback and
+    replay for a verifier that records what it has already accepted.
+    AnchorVerifier is that record. Pins update ONLY on success:
+    ``latest_head`` (the accepted checkpoint's ledger head), ``min_seq``
+    (one past the highest accepted seq, so the next checkpoint must be
+    strictly newer) and ``seen_nonces`` (every accepted nonce).
+
+    Strict by default (``strict=True``): a checkpoint must carry a valid
+    seq and a fresh nonce, must not be expired (``max_age``, default
+    300s), must meet the pinned min_seq, must not replay a seen nonce,
+    and must not move the ledger head away from the pinned latest_head
+    unless the caller explicitly passes that new head as
+    ``expected_ledger`` (authorizing the advance, which re-pins it).
+    Legacy checkpoints without seq/nonce therefore fail strict mode.
+    ``strict=False`` restores the legacy verify_anchor behaviour (no
+    freshness/head requirement), while still recording pins and
+    rejecting a replayed nonce or a seq below the pinned min_seq when
+    those fields are present.
+
+    Persist ``state()`` and restore with ``from_state()`` to keep the
+    pins across restarts; a fresh verifier has no rollback memory.
+    """
+
+    def __init__(self, witness_key, expected_ledger=None, *, strict=True,
+                 max_age=300, latest_head=None, min_seq=0, seen_nonces=None):
+        if not _is_seq(min_seq):
+            raise ValueError("min_seq must be a non-negative int")
+        if strict and (isinstance(max_age, bool)
+                       or not isinstance(max_age, (int, float))
+                       or not math.isfinite(max_age) or max_age <= 0):
+            raise ValueError("strict mode requires a positive max_age")
+        self.witness_key = witness_key
+        self.strict = bool(strict)
+        self.max_age = max_age
+        self.latest_head = latest_head if latest_head is not None else expected_ledger
+        self.min_seq = min_seq
+        self.seen_nonces = set(seen_nonces or ())
+        self.latest_seq = None
+
+    @property
+    def pinned_head(self):
+        return self.latest_head
+
+    @pinned_head.setter
+    def pinned_head(self, value):
+        self.latest_head = value
+
+    def verify(self, cp, expected_ledger=None, *, now=None,
+               expected_nonce=None, max_age=None):
+        if not isinstance(cp, dict):
+            return False
+        seq = cp.get("seq")
+        nonce = cp.get("nonce")
+        head = cp.get("ledger")
+        if isinstance(nonce, str) and nonce in self.seen_nonces:
+            return False
+        if _is_seq(seq) and seq < self.min_seq:
+            return False
+        if self.strict:
+            if not _is_seq(seq):
+                return False
+            if not isinstance(nonce, str) or not nonce:
+                return False
+            effective_max_age = self.max_age if max_age is None else max_age
+            if effective_max_age is None:
+                return False
+            if (self.latest_head is not None and head != self.latest_head
+                    and expected_ledger != head):
+                return False
+            expected = (expected_ledger if expected_ledger is not None
+                        else self.latest_head)
+        else:
+            effective_max_age = max_age
+            expected = expected_ledger
+        ok = verify_anchor(
+            cp, self.witness_key, expected_ledger=expected,
+            max_age=effective_max_age, now=now,
+            min_seq=self.min_seq if (self.strict or _is_seq(seq)) else None,
+            expected_nonce=expected_nonce,
+            seen_nonces=self.seen_nonces if isinstance(nonce, str) else None,
+        )
+        if not ok:
+            return False
+        if isinstance(nonce, str) and nonce:
+            self.seen_nonces.add(nonce)
+        if _is_seq(seq):
+            self.latest_seq = seq
+            self.min_seq = max(self.min_seq, seq + 1)
+        if isinstance(head, str) and head:
+            self.latest_head = head
+        return True
+
+    def verify_anchor(self, cp, expected_ledger=None, **kwargs):
+        return self.verify(cp, expected_ledger, **kwargs)
+
+    check = verify
+    __call__ = verify
+
+    def state(self):
+        """JSON-serializable pins, for persistence across restarts."""
+        return {"latest_head": self.latest_head,
+                "min_seq": self.min_seq,
+                "latest_seq": self.latest_seq,
+                "seen_nonces": sorted(self.seen_nonces)}
+
+    to_dict = state
+
+    @classmethod
+    def from_state(cls, witness_key, state, **kwargs):
+        state = state or {}
+        verifier = cls(
+            witness_key,
+            latest_head=state.get("latest_head"),
+            min_seq=state.get("min_seq", 0),
+            seen_nonces=state.get("seen_nonces", ()),
+            **kwargs,
+        )
+        verifier.latest_seq = state.get("latest_seq")
+        return verifier

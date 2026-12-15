@@ -77,3 +77,26 @@ class Provenance:
                 visited.add(node)
                 stack.pop()
         return out
+
+
+    def status(self, id_=None, claim_id=None):
+        """Return "OK" or "PAUSE" for the recovery_gate seam.
+
+        recovery_gate.gate(...) requires provenance_status == "OK";
+        pass ``provenance_status=prov.status(claim_id)``. "OK" only when
+        chain() verifies the full ancestry (present, acyclic, approved,
+        not self-approved); missing/cycle/unapproved/self-approved is
+        "PAUSE". With no id, "OK" only when the graph is non-empty and
+        every node's chain verifies; an empty graph is "PAUSE" (unknown
+        provenance must not pass recovery).
+        """
+        target = claim_id if claim_id is not None else id_
+        if target is None:
+            if not self.nodes:
+                return "PAUSE"
+            return "OK" if all(
+                isinstance(self.chain(node_id), list)
+                for node_id in self.nodes
+            ) else "PAUSE"
+        result = self.chain(target)
+        return "OK" if isinstance(result, list) and result else "PAUSE"

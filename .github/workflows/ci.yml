@@ -20,3 +20,4 @@ jobs:
       - run: python3 test_mistral_findings.py
       - run: python3 test_all_findings.py
       - run: python3 test_kimi_findings.py
+      - run: python3 test_qwen_mutation.py

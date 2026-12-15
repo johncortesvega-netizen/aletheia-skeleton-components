@@ -1,6 +1,6 @@
 # ROADMAP — ALETHEIA SKELETON COMPONENTS
 Principle: implemented != verified. No component certifies its own integrity solely through evidence it exclusively controls. Compromise must be detectable, contestable, recoverable.
-## Done (28 modules incl registry, echo_custody, anchor, prototype / functionally tested)
+## Done (29 modules incl registry, echo_custody, anchor, prototype / functionally tested)
 baseline, provenance, echo_well, receipts, triage, recovery, owner_override, hysteresis, audit_clocks, fourth_wall, chronos, floor_scaling, fata_morgana, esi, random_truth, sensor_health, friction_resolver, formation_vector, depreciation_sensor, observation_awareness, rebound_puzzle, fragment_container, science_tether, memory_decay, claim_split
 ## Maturity levels (evidence required, per module, never inherited)
 1 Prototype 2 Functionally tested 3 Adversarially tested 4 Independently verified 5 Deployment validated

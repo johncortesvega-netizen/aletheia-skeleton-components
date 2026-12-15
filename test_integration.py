@@ -35,4 +35,10 @@ def test_spine():
     path=tempfile.mktemp(); e=EchoCustody(path); e.deposit({"id":"bad"},"quarantine"); assert e.manifest()["count"]==1; os.unlink(path)
     print("SPINE TEST PASS")
 
-if __name__=="__main__": test_integration(); test_spine()
+
+def test_recovery_gate():
+    from recovery_gate import gate
+    assert gate(True,"OK",True,True)["decision"]=="HUMAN_REVIEW"
+    assert gate(True,"PAUSE",True,True)["decision"]=="PAUSE"
+    print("RECOVERY GATE TEST PASS")
+if __name__=="__main__": test_integration(); test_spine(); test_recovery_gate()

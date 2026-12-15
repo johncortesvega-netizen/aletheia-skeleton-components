@@ -40,7 +40,7 @@ def test_registry_declared_only():
     assert ind["distinct_declared_roots"]==3, ind
     assert ind["verified_independent_roots"]==0, ind
     assert ind["declared_only"] is True, ind
-    assert ind["known"] is True, ind
+    assert ind["declared_known"] is True; assert ind["verified_independent"] is False; assert ind["known"] is False, ind
     same=Registry()
     for i in range(3): same.map_source(f"s{i}",f"org{i}","shared-root")
     ind2=same.independence(["s0","s1","s2"])

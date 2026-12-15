@@ -16,7 +16,7 @@ r.map_source("s4", "OrgC", "Root3")
 assert r.org_of("s1") == "orga" and r.root_of("s1") == "root1"
 ind = r.independence(["s1", "s2", "s3", "s4"])
 assert ind["orgs"] == 3 and ind["roots"] == 3, ind
-assert ind["known"] is True, ind  # s2/s3/s4: pairwise distinct org AND root
+assert ind["declared_known"] is True and ind["verified_independent"] is False and ind["known"] is False, ind  # s2/s3/s4: pairwise distinct org AND root
 assert ind["declared_only"] is True and ind["verified_independent_roots"] == 0, ind
 
 # Case/whitespace variants are the same org/root, not independent sources.
@@ -25,7 +25,7 @@ r2.map_source("a", " OrgA ", "Root1")
 r2.map_source("b", "orga", " root1 ")
 r2.map_source("c", "ORGA", "ROOT1")
 ind2 = r2.independence(["a", "b", "c"])
-assert ind2["orgs"] == 1 and ind2["roots"] == 1 and ind2["known"] is False, ind2
+assert ind2["orgs"] == 1 and ind2["roots"] == 1 and ind2["declared_known"] is False and ind2["verified_independent"] is False and ind2["known"] is False, ind2
 
 # Three orgs and three roots, but no triple pairwise distinct in both:
 # any org-distinct triple includes both B and C, which share root r1.
@@ -40,7 +40,7 @@ for source, org, root in [
     r3.map_source(source, org, root)
 ind3 = r3.independence(["s1", "s2", "s3", "s4", "s5"])
 assert ind3["orgs"] == 3 and ind3["roots"] == 3, ind3
-assert ind3["known"] is False, ind3
+assert ind3["declared_known"] is False, ind3
 assert ind3["declared_only"] is True and ind3["verified_independent_roots"] == 0, ind3
 
 # Unknown org/root is still not independent; disputed still pauses.

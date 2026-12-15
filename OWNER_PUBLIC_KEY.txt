@@ -1,1 +1,1 @@
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDeIBZcggqrM1nViMHIWJ5M1cDLwpqYFzA54MEbQ7ONb johnny-aletheia
+REVOKED awaiting new owner public key

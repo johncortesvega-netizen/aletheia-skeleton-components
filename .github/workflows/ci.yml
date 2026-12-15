@@ -10,3 +10,6 @@ jobs:
       - run: python -c "import test_now; test_now.test_all(); test_now.test_modules(); test_now.test_more(); test_now.test_next10()"
       - run: python test_adversarial.py
       - run: python test_integration.py
+      - run: python3 test_rebound_shield.py
+      - run: python3 test_fuzz_rigorous.py
+      - run: python3 test_theorem_trace.py

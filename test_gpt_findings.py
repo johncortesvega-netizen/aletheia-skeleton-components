@@ -44,7 +44,7 @@ def test_registry_declared_only():
     same=Registry()
     for i in range(3): same.map_source(f"s{i}",f"org{i}","shared-root")
     ind2=same.independence(["s0","s1","s2"])
-    assert ind2["distinct_declared_roots"]==1 and ind2["known"] is False, ind2
+    assert ind2["distinct_declared_roots"]==1 and ind2["declared_known"] is False and ind2["verified_independent"] is False and ind2["known"] is False, ind2
     print("registry declared only OK")
 
 def test_truncation_checkpoint():

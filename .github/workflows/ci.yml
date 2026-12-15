@@ -13,3 +13,4 @@ jobs:
       - run: python3 test_rebound_shield.py
       - run: python3 test_fuzz_rigorous.py
       - run: python3 test_theorem_trace.py
+      - run: python test_gpt_findings.py

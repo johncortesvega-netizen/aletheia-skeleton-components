@@ -1,0 +1,133 @@
+"""Runtime enforcement of the pinned owner (Johnny) SSH signing key.
+
+The owner public key is read from ``OWNER_PUBLIC_KEY.txt`` next to this
+module. That file is not trusted blindly: its contents must be exactly the
+pinned ``ssh-ed25519`` key for identity ``johnny-aletheia`` below. A missing,
+malformed, or substituted pin fails closed (verification returns ``False``).
+
+Signatures are checked with OpenSSH:
+
+    ssh-keygen -Y verify -f <allowed_signers> -I johnny-aletheia \
+        -n aletheia -s <signature>
+
+with the message supplied on stdin. Any error -- bad pin, bad signature,
+missing ``ssh-keygen``, timeout -- returns ``False``.
+"""
+
+import base64
+import binascii
+import subprocess
+import tempfile
+from pathlib import Path
+
+__all__ = ["verify_owner_signature", "load_pinned_owner_key"]
+
+OWNER_IDENTITY = "johnny-aletheia"
+SIGNATURE_NAMESPACE = "aletheia"
+KEY_TYPE = "ssh-ed25519"
+# Pinned owner key blob. OWNER_PUBLIC_KEY.txt must match this exactly;
+# rotating the owner key requires changing this pin deliberately.
+PINNED_KEY_BLOB = (
+    "AAAAC3NzaC1lZDI1NTE5AAAAIBCEIul+dKmRm3jbJGyY6RDelPJtlD2oH70Qhg4UScMK"
+)
+DEFAULT_PIN_PATH = Path(__file__).with_name("OWNER_PUBLIC_KEY.txt")
+_MAX_SIGNATURE_BYTES = 16384
+
+
+def _read_ssh_string(data, offset):
+    if offset + 4 > len(data):
+        raise ValueError("truncated SSH string")
+    length = int.from_bytes(data[offset:offset + 4], "big")
+    start = offset + 4
+    end = start + length
+    if end > len(data):
+        raise ValueError("truncated SSH string")
+    return data[start:end], end
+
+
+def load_pinned_owner_key(pin_path=None):
+    """Return the pinned key blob, or None if the pin is missing/malformed."""
+    path = DEFAULT_PIN_PATH if pin_path is None else Path(pin_path)
+    try:
+        text = path.read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    parts = lines[0].split()
+    if len(parts) != 3:
+        return None
+    key_type, blob, comment = parts
+    if key_type != KEY_TYPE or comment != OWNER_IDENTITY:
+        return None
+    if blob != PINNED_KEY_BLOB:
+        return None
+    try:
+        decoded = base64.b64decode(blob, validate=True)
+        algorithm, offset = _read_ssh_string(decoded, 0)
+        key_bytes, offset = _read_ssh_string(decoded, offset)
+    except (binascii.Error, ValueError):
+        return None
+    if algorithm != KEY_TYPE.encode("ascii"):
+        return None
+    if len(key_bytes) != 32 or offset != len(decoded):
+        return None
+    return blob
+
+
+def _as_bytes(value):
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    return None
+
+
+def verify_owner_signature(message, signature, pin_path=None):
+    """Return True only if `signature` is Johnny's valid signature of
+    `message` in namespace "aletheia" under the pinned owner key.
+
+    Fails closed: returns False for a missing/malformed/substituted pin,
+    a malformed or non-matching signature, or any verification error.
+    """
+    message_bytes = _as_bytes(message)
+    signature_bytes = _as_bytes(signature)
+    if message_bytes is None or signature_bytes is None:
+        return False
+    if not signature_bytes or len(signature_bytes) > _MAX_SIGNATURE_BYTES:
+        return False
+    if b"BEGIN SSH SIGNATURE" not in signature_bytes:
+        return False
+    if b"END SSH SIGNATURE" not in signature_bytes:
+        return False
+    blob = load_pinned_owner_key(pin_path)
+    if blob is None:
+        return False
+    if not signature_bytes.endswith(b"\n"):
+        signature_bytes += b"\n"
+    try:
+        with tempfile.TemporaryDirectory(prefix="aletheia-owner-key-") as tmp:
+            allowed_signers = Path(tmp) / "allowed_signers"
+            signature_file = Path(tmp) / "signature"
+            allowed_signers.write_text(
+                f"{OWNER_IDENTITY} {KEY_TYPE} {blob}\n", encoding="ascii"
+            )
+            signature_file.write_bytes(signature_bytes)
+            result = subprocess.run(
+                [
+                    "ssh-keygen", "-Y", "verify",
+                    "-f", str(allowed_signers),
+                    "-I", OWNER_IDENTITY,
+                    "-n", SIGNATURE_NAMESPACE,
+                    "-s", str(signature_file),
+                ],
+                input=message_bytes,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0

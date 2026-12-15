@@ -1,0 +1,12 @@
+{
+  "repo": "https://github.com/johncortesvega-netizen/aletheia-skeleton-components",
+  "commit": "3c96639",
+  "scope": "5 core modules IA-03",
+  "files": {
+    "registry.py": "07d1267e8de4dd2f0607fb7d2fe02341959d22e283a2864cb5a82c5eafb372c2",
+    "provenance.py": "6f8819dd2c72224728f41304519b30a826041e672c855e95a141512a41cc02fc",
+    "receipts.py": "0342069c75f17f27a22178aa9bf46aae0547865f0c7e389651f646128d319933",
+    "anchor.py": "ef99c457f824ec557c3d0e92c45521b545a14d9432c61330cee3cfb5a8bcba2b",
+    "echo_custody.py": "2ed2b0204cb791aa774825450ad77e566782654fbccdadd844475f07794ca5ee"
+  }
+}

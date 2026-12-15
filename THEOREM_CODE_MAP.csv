@@ -1,0 +1,2 @@
+mapping_id,theorem_id,lean_file,lean_hash,formal_property,classification,python_file,python_symbol,expected_result,test_id,assumptions,limitations,status
+MAP-A64-TA1-4,T_A1_4_three_ids_one_org_is_pause,ALETHEIA_393_A64_PROVENANCE_LOCKED.lean,fdb5b4b20edf89ade886adbe4174a328e79e95bc8876ca80355aaa8d6c282821,"3 IDs 1 org Known supplied -> Pause","F=YES I=YES T=YES E=NO",registry.py,Registry.independence,"known=False / PAUSE_DISPUTED",test_integration,"org identities correctly established","declared org != verified control != independent origin",requires independent reproduction

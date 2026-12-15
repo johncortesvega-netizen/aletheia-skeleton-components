@@ -52,7 +52,7 @@ def test_next10():
     from claim_split import label
     assert check(1,1)["match"]; assert resolve("a","b")["status"]=="ESCALATE"
     assert vector(1,2,3,4,5)["resistance"]==5; assert detect(10,7)["weakened"]
-    assert map_exposure(["x"])["x"]["independent"]
+    assert map_exposure(["x"])["x"]["independent"]=="UNKNOWN"
     c=challenge(1); assert solve(c,c)
     f=Fragment("o"); assert f.handoff("d",True)=="CUSTODY_ACCEPTED"
     assert tether("math")!=tether("logic")

@@ -1,2 +1,2 @@
-"""Observation Awareness: map exposure, protect independence."""
-def map_exposure(sources): return {s:{"exposed":True,"independent":True} for s in sources}
+"""Observation Awareness: exposure only. Independence is Registry/Provenance job. Unknown != independent."""
+def map_exposure(sources): return {s:{"exposed":True,"independent":"UNKNOWN"} for s in sources}

@@ -1,37 +1,13 @@
 # ALETHEIA SKELETON COMPONENTS
-
-The buildable-today layer of the Trillion Dollar Blueprint / Master Architecture.
-No new math needed. The spine.
-
-Human decides. Machine checks. Mirror, not a throne. Pattern, not proof.
-
-## Modules
-- `baseline.py` — Versioned Baseline + Rule Registry
-- `provenance.py` — Provenance Graph + Dependency Receipt
-- `echo_well.py` — Append-only quarantine sink (no execution, no steering, no return)
-- `receipts.py` — Hash-chained receipt ledger (SHA-256, append-only)
-- `triage.py` — Risk Triage that routes, never adjudicates
-- `recovery.py` — Recovery Fork: Normal / Heavily Corrupted / Unrecoverable / Ambiguous Parity
-
-- `owner_override.py` — only owner, logged before -> after
-- `hysteresis.py` — transfer delay, cancel during hold
-- `audit_clocks.py` — Reflex / Rhythm / Horizon
-- `fourth_wall.py` — probe with nothing of value, signal is not verdict
-- `chronos.py` — independent clocks, preserve disagreement
-- `floor_scaling.py` — protection scales with consequence, M-of-N
-
-- `fata_morgana.py` — readable is not resident, Frogleap, never zero watchers
-- `esi.py` — Elephant loop: freeze, learn from outside, roll back if worse
-- `random_truth.py` — bounded random checks with custody seed
-
-- `sensor_health.py`, `friction_resolver.py`, `formation_vector.py`, `depreciation_sensor.py`, `observation_awareness.py`, `rebound_puzzle.py`, `fragment_container.py`, `science_tether.py`, `memory_decay.py`, `claim_split.py` — see ROADMAP.md
-
+Buildable today. Human decides. Machine checks. Mirror, not a throne.
+Concept architecture / prototype, not validated hardware. Implemented != verified.
+## Modules (28)
+anchor, audit_clocks, baseline, chronos, claim_split, depreciation_sensor, echo_custody, echo_well, esi, fata_morgana, floor_scaling, formation_vector, fourth_wall, fragment_container, friction_resolver, hysteresis, memory_decay, observation_awareness, owner_override, provenance, random_truth, rebound_puzzle, receipts, recovery, registry, science_tether, sensor_health, triage
+## Docs
+ROADMAP, THREAT_MODEL, CONTRACTS, MATURITY, LIMITATIONS, G1_2_REGISTRY_UPSTREAM_AUDIT, REBUTTAL_G1
+## Tests
+python -c "import test_now; test_now.test_all(); test_now.test_modules(); test_now.test_more(); test_now.test_next10()"
+python test_adversarial.py
+CI runs both on every push.
 ## Invariants
-NEVER ZERO WATCHERS. Never rebuild from what took it. Triage routes, never adjudicates.
-Anchor immutable, description separate. Contradiction preserved, failed read remains evidence.
-Echo Well: no execution, no steering, no return.
-
-Canon vs Proposal: proposals are never locked as canon. Numbers are illustrative and deployment-tunable.
-No second source for operational effectiveness. Concept architecture, not validated hardware.
-
-Full record: https://johnsimplified.nl/links--downloads
+Never zero watchers. Echo Well no execution/retrieval. Triage routes, never adjudicates. Unknown is not independent. No epistemic promotion. No self-certification. No silent repair.

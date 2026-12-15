@@ -15,7 +15,7 @@ broader suites still passed:
    length check is the only thing that can reject it.
 """
 
-from receipts import GENESIS, ledger
+from receipts import GENESIS, Ledger
 from recovery_gate import gate
 from registry import Registry
 
@@ -87,7 +87,7 @@ assert reg2.version == 2, reg2.version
 
 # --- 3. Truncation: expected_len mismatch fails directly -------------------
 
-book = ledger()
+book = Ledger()
 for i in (1, 2, 3):
     book.append("event-%d" % i, "alice", {"i": i})
 checkpoint_head = book.head()

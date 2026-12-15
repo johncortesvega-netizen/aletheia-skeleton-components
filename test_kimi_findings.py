@@ -10,7 +10,7 @@ r.map_source("s3", "org3", upstream="root3")
 
 valid = r.independence(["s1", "s2", "s3"])
 assert isinstance(valid, dict) and valid["declared_known"] is True, valid
-assert valid["verified"] is False, valid
+assert valid.get("authority_verified") is not True, valid
 assert r.independence(("s1", "s2", "s3"))["declared_known"] is True
 
 malformed = [

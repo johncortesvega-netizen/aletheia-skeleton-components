@@ -1,19 +1,23 @@
 # Keys
 
-## Owner public key — REVOKED
+## Owner public key — ACTIVE
 
-**REVOKED awaiting new owner public key.**
+The active owner public key is pinned in [`OWNER_PUBLIC_KEY.txt`](OWNER_PUBLIC_KEY.txt):
 
-Note: previous public key revoked 2026-12-15 passphrase issue. The previous owner public key must no longer be trusted. [`OWNER_PUBLIC_KEY.txt`](OWNER_PUBLIC_KEY.txt) has been replaced with a revocation notice and does not currently pin a usable owner public key.
+```text
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBCEIul+dKmRm3jbJGyY6RDelPJtlD2oH7OQhg4UScMK johnny-aletheia
+```
 
-When a new owner public key is ready, pinning it is a deliberate decision by the owner, made in a visible commit that updates both `OWNER_PUBLIC_KEY.txt` and this file. Do not silently substitute another key.
+Note: previous public key revoked 2026-12-15 passphrase issue. The previous owner public key must no longer be trusted.
+
+Pinning this key is a deliberate decision by the owner, made in a visible commit that updates both `OWNER_PUBLIC_KEY.txt` and this file. Do not silently substitute another key.
 
 The matching private key is held by the owner on their phone. It is not in this repository and must never be committed, uploaded, pasted, or shared. Only a public key is published here.
 
 ## Variables and invariants
 
 - **Variables are yours.** Your local choices and configuration are yours to set and change.
-- **Invariants are fixed.** The rules above do not change with local configuration: the private key stays private on the owner's phone, the previous owner public key is revoked and must not be trusted, and no new owner public key is pinned until the owner deliberately adds it in a visible commit that updates both `OWNER_PUBLIC_KEY.txt` and this file.
+- **Invariants are fixed.** The rules above do not change with local configuration: the private key stays private on the owner's phone, the previous owner public key is revoked and must not be trusted, and the active owner public key pinned in `OWNER_PUBLIC_KEY.txt` and this file must not be silently substituted.
 
 ## Demo keys are not production keys
 

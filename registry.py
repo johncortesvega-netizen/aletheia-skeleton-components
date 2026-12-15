@@ -151,6 +151,25 @@ class Registry:
         return {"version": self.version, "hash": hashlib.sha256(data.encode()).hexdigest()}
 
     def independence(self, sources):
+        # Kimi D1: malformed/unhashable input fails closed, never raises.
+        try:
+            if isinstance(sources, (str, bytes, bytearray, dict)):
+                return "UNKNOWN_NOT_INDEPENDENT"
+            sources = list(sources)
+        except Exception:
+            return "UNKNOWN_NOT_INDEPENDENT"
+        if any(not isinstance(s, str) or not s.strip() for s in sources):
+            return "UNKNOWN_NOT_INDEPENDENT"
+        try:
+            entries = [(self.org_of(s), self.root_of(s)) for s in sources]
+        except Exception:
+            return "UNKNOWN_NOT_INDEPENDENT"
+        if any(
+            (org is not None and not isinstance(org, str))
+            or (root is not None and not isinstance(root, str))
+            for org, root in entries
+        ):
+            return "UNKNOWN_NOT_INDEPENDENT"
         sources = list(sources)
         if any(s in self.disputed for s in sources):
             return "PAUSE_DISPUTED"

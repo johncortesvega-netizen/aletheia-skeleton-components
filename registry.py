@@ -1,0 +1,19 @@
+"""Versioned Registry: aliasMap + dispute + upstream roots. Unknown != independent."""
+import hashlib, json
+class Registry:
+    def __init__(self): self.alias={}; self.upstream={}; self.disputed=set(); self.version=0
+    def map_source(self,source,org,upstream=None):
+        self.alias[source]=org
+        if upstream: self.upstream[source]=upstream
+        self.version+=1
+    def dispute(self,source): self.disputed.add(source)
+    def org_of(self,source): return self.alias.get(source)
+    def root_of(self,source): return self.upstream.get(source)  # None = unknown, not independent
+    def receipt(self):
+        data=json.dumps({"alias":self.alias,"upstream":self.upstream,"v":self.version},sort_keys=True)
+        return {"version":self.version,"hash":hashlib.sha256(data.encode()).hexdigest()}
+    def independence(self,sources):
+        if any(s in self.disputed for s in sources): return "PAUSE_DISPUTED"
+        orgs={self.org_of(s) for s in sources}; roots={self.root_of(s) for s in sources}
+        if None in orgs or None in roots: return "UNKNOWN_NOT_INDEPENDENT"
+        return {"orgs":len(orgs),"roots":len(roots),"known":len(orgs)>=3 and len(roots)>=3}

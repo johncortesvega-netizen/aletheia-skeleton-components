@@ -1,0 +1,4 @@
+<!doctype html><title>Aletheia Tamper Demo</title><h1>Tamper Demo</h1>
+<p>Plain English: edit a receipt, the seal breaks. Limitation: rewriting the WHOLE notebook recomputes seals — that is why external anchoring exists.</p>
+<textarea id=t>Receipt 1: stack delivered</textarea><button onclick="check()">Verify</button><p id=out></p>
+<script>const orig=document.getElementById('t').value;function check(){document.getElementById('out').textContent=document.getElementById('t').value===orig?'SEAL OK':'SEAL BROKEN — tamper detected'}</script>

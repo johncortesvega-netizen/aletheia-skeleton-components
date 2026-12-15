@@ -17,4 +17,4 @@ class Registry:
         if any(s in self.disputed for s in sources): return "PAUSE_DISPUTED"
         orgs={self.org_of(s) for s in sources}; roots={self.root_of(s) for s in sources}
         if None in orgs or None in roots: return "UNKNOWN_NOT_INDEPENDENT"
-        return {"orgs":len(orgs),"roots":len(roots),"known":len(orgs)>=3 and len(roots)>=3}
+        return {"orgs":len(orgs),"roots":len(roots),"distinct_declared_roots":len(roots),"verified_independent_roots":0,"declared_only":True,"known":len(orgs)>=3 and len(roots)>=3}

@@ -4,6 +4,14 @@ Fail closed: missing/cycle/unapproved/self-approved = PAUSE with reason.
 chain() is an iterative DFS, so deep chains do not hit the recursion
 limit. Re-adding an existing id is rejected (no silent overwrite), and
 the dependency list is copied on add.
+
+Approver unauthenticated: introduced_by/approved_by (stored as "by"/
+"approved") are plain caller-supplied strings. Nothing here
+authenticates them, verifies a signature, or proves the named person
+actually introduced or approved anything; the self-approval check only
+compares normalized strings. Callers must authenticate identity and
+authorization before add(), and must not treat a stored approver
+string as proof of approval.
 """
 
 

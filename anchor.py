@@ -112,6 +112,9 @@ def verify_anchor(cp, witness_key, expected_ledger=None, *,
         if (not isinstance(checkpoint_hash, str) or not checkpoint_hash
                 or not checkpoint_hash.isascii()):
             return False
+        # Reject unsigned extra fields: only signed/known fields may be present.
+        if set(cp) - {"ledger", "witness", "time", "seq", "nonce", "checkpoint", "signature"}:
+            return False
         key = _key_bytes(witness_key)
         if key is None:
             return False
@@ -173,6 +176,19 @@ def verify_anchor(cp, witness_key, expected_ledger=None, *,
     except Exception:
         return False
 
+
+
+def verify_anchor_strict(cp, witness_key, expected_ledger=None, *, max_age, min_seq, seen_nonces, now=None, expected_nonce=None):
+    """Strict verify_anchor: freshness/replay policies are mandatory.
+
+    Unlike verify_anchor, max_age, min_seq and seen_nonces must all be
+    supplied (keyword-only, no defaults) and must not be None, so a caller
+    cannot silently skip age, sequence or replay checks. Unsigned extra
+    fields are rejected by verify_anchor.
+    """
+    if max_age is None or min_seq is None or seen_nonces is None:
+        return False
+    return verify_anchor(cp, witness_key, expected_ledger, max_age=max_age, now=now, min_seq=min_seq, expected_nonce=expected_nonce, seen_nonces=seen_nonces)
 
 if __name__ == "__main__":
     cp = checkpoint("ledger-1", "witness-a", "secret", seq=1, nonce="demo-nonce")

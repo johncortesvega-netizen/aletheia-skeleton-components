@@ -6,7 +6,7 @@ def test_integration():
     # shared upstream: 3 orgs 1 root != independent
     r=Registry()
     for s,o in [("a","o1"),("b","o2"),("c","o3")]: r.map_source(s,o,"root1")
-    assert r.independence(["a","b","c"])["known"] is False
+    ind=r.independence(["a","b","c"]); assert ind["declared_known"] is False and ind["verified_independent"] is False and ind["known"] is False
     # disputed propagates
     r.dispute("a",by="j",why="ownership"); assert r.independence(["a","b","c"])=="PAUSE_DISPUTED"
     # registry snapshot binding: receipt changes on mutation

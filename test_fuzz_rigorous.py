@@ -22,7 +22,7 @@ for trial in range(500):
     for i in range(3):
         r.map_source(f"s{i}",f"org{i}",upstream=random.choice([None,"rootA","rootB",f"root{i}"]))
     res=r.independence(["s0","s1","s2"])
-    if isinstance(res,dict) and res["known"]: assert res["orgs"]>=3 and res["roots"]>=3
+    if isinstance(res,dict): assert res["verified_independent"] is False and res["known"] is False; assert (not res["declared_known"]) or (res["orgs"]>=3 and res["roots"]>=3)
 print("PROPERTY REGISTRY 500 PASS")
 led=Ledger(); led.append("a","x",{}); led.append("b","y",{}); led.chain[1]["prev"]="FAKE"; assert not led.verify()
 print("MUTATION PREV-LINK PASS")

@@ -16,9 +16,9 @@ for k in ["alpha","beta","gamma-123","long-key-"*10]:
     assert not verify_anchor(cp,k+"-wrong")
     assert not verify_anchor(checkpoint(led.chain[-1]["hash"],"witness"),k)
 r=Registry(); r.map_source("s1","org1",upstream="root1"); r.map_source("s2","org2",upstream="root2"); r.map_source("s3","org3",upstream="root3")
-assert r.independence(["s1","s2","s3"])["known"] is True
+ind=r.independence(["s1","s2","s3"]); assert ind["declared_known"] is True and ind["verified_independent"] is False and ind["known"] is False
 r.map_source("s3","org3",upstream="root1")
-assert r.independence(["s1","s2","s3"])["known"] is False
+ind=r.independence(["s1","s2","s3"]); assert ind["declared_known"] is False and ind["verified_independent"] is False and ind["known"] is False
 r.dispute("s2",by="tester",why="check")
 assert r.independence(["s1","s2","s3"])=="PAUSE_DISPUTED"
 r2=Registry(); r2.map_source("x","orgX")

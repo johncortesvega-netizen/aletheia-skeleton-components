@@ -14,7 +14,7 @@ def test_adversarial():
     except PermissionError: pass
     # compromised registry: shared root / unknown / disputed
     r=Registry(); r.map_source("a","o1","root"); r.map_source("b","o2","root"); r.map_source("c","o3","root")
-    assert r.independence(["a","b","c"])["known"] is False
+    ind=r.independence(["a","b","c"]); assert ind["declared_known"] is False and ind["verified_independent"] is False and ind["known"] is False
     r2=Registry(); r2.map_source("a","o1"); assert r2.independence(["a"])=="UNKNOWN_NOT_INDEPENDENT"
     print("ADVERSARIAL TESTS PASS")
 if __name__=="__main__": test_adversarial()

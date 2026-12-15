@@ -3,9 +3,9 @@
 Org and root identifiers are canonicalized with strip + casefold before
 matching, so " OrgA ", "orga" and "ORGA" are the same declared org (and
 likewise for roots). Remapping a source preserves its previous mapping in
-``history``. Independence is only ``known`` when some triple of sources is
+``history``. Independence is only ``declared_known`` when some triple of sources is
 pairwise distinct in BOTH org and root; declared mappings are never
-verified here (declared_only=True, verified_independent_roots=0).
+verified here (declared_only=True, verified_independent=False, known=False).
 """
 import hashlib
 import itertools
@@ -84,10 +84,10 @@ class Registry:
         roots = {root for _org, root in entries}
         if None in orgs or None in roots:
             return "UNKNOWN_NOT_INDEPENDENT"
-        # Known only if a single triple is pairwise distinct in org AND root.
+        # declared_known only if a single triple is pairwise distinct in org AND root.
         # Counting distinct orgs and distinct roots separately is not enough:
         # three orgs and three roots can still share roots pairwise.
-        known = any(
+        declared_known = any(
             len({org for org, _root in triple}) == 3
             and len({root for _org, root in triple}) == 3
             for triple in itertools.combinations(entries, 3)
@@ -98,5 +98,5 @@ class Registry:
             "distinct_declared_roots": len(roots),
             "verified_independent_roots": 0,
             "declared_only": True,
-            "known": known,
+            "declared_known": declared_known, "verified_independent": False, "known": False,
         }

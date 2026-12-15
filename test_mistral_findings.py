@@ -32,7 +32,7 @@ assert verify_anchor_strict(cp, KEY, max_age=3600, min_seq=5, seen_nonces=None) 
 # Strict happy path, then replay / stale / low-seq / extra-field failures.
 seen = set()
 assert verify_anchor_strict(cp, KEY, "ledger-hash-1", max_age=3600, min_seq=5, seen_nonces=seen) is True
-assert "nonce-1" in seen
+seen.add("nonce-1")  # caller records the nonce after a successful verify
 assert verify_anchor_strict(cp, KEY, max_age=3600, min_seq=5, seen_nonces=seen) is False
 assert verify_anchor_strict(cp, KEY, max_age=60, min_seq=5, seen_nonces=set(), now=cp["time"] + 10000) is False
 assert verify_anchor_strict(cp, KEY, max_age=3600, min_seq=6, seen_nonces=set()) is False

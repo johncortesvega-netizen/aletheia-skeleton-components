@@ -57,10 +57,13 @@ class Provenance:
                 if not isinstance(record, dict):
                     return {"status": "PAUSE", "reason": "malformed_node", "at": node}
                 approved = record.get("approved")
-                if approved is None or (isinstance(approved, str) and not approved.strip()):
+                if not isinstance(approved, str) or not approved.strip():  # Kimi D2: non-string approver PAUSEs
                     return {"status": "PAUSE", "reason": "unapproved", "at": node}
                 introduced = record.get("by")
-                if introduced not in (None, "") and _person(approved) == _person(introduced):
+                # Kimi D2: non-string introduced_by PAUSEs, never passes as distinct.
+                if not isinstance(introduced, str) or not introduced.strip():
+                    return {"status": "PAUSE", "reason": "malformed_introduced_by", "at": node}
+                if _person(approved) == _person(introduced):
                     return {"status": "PAUSE", "reason": "self_approved", "at": node}
                 visiting.add(node)
                 out.append(node)

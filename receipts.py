@@ -15,3 +15,10 @@ class Ledger:
             if h!=r["hash"]: return False
             prev=r["hash"]
         return True
+    def head(self):
+        return self.chain[-1]["hash"] if self.chain else "GENESIS"
+    def verify_against_checkpoint(self,expected_head,expected_len=None):
+        if not self.verify(): return False
+        if self.head()!=expected_head: return False
+        if expected_len is not None and len(self.chain)!=expected_len: return False
+        return True

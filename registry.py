@@ -98,5 +98,5 @@ class Registry:
             "distinct_declared_roots": len(roots),
             "verified_independent_roots": 0,
             "declared_only": True,
-            "known": known,
+            "declared_known": declared_known, "verified_independent": False, "known": False,
         }

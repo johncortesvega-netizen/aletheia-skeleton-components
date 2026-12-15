@@ -54,6 +54,23 @@ class Registry:
         self.version += 1
         self.dispute_log.append({"source": source, "by": by, "why": why})
 
+    def resolve_dispute(self, source, by="unknown", why=""):
+        """Resolve a dispute without erasing it.
+
+        Removes source from disputed (so it can count again) and appends a
+        resolve_dispute event to history. The original record(s) in
+        dispute_log are preserved unchanged, and copies are embedded in
+        the history event. Returns False (no version bump, no history
+        entry) if the source is not currently disputed.
+        """
+        if source not in self.disputed:
+            return False
+        self.disputed.discard(source)
+        self.version += 1
+        preserved = [dict(entry) for entry in self.dispute_log if entry.get("source") == source]
+        self.history.append({"event": "resolve_dispute", "source": source, "by": by, "why": why, "dispute": preserved, "version": self.version})
+        return True
+
     def org_of(self, source):
         return _canon(self.alias.get(source))
 

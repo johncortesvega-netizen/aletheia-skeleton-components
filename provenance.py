@@ -1,17 +1,71 @@
-"""Provenance Graph: who introduced what, who approved it. Fail closed: missing/cycle = PAUSE with reason."""
+"""Provenance Graph: who introduced what, who approved it.
+
+Fail closed: missing/cycle/unapproved/self-approved = PAUSE with reason.
+chain() is an iterative DFS, so deep chains do not hit the recursion
+limit. Re-adding an existing id is rejected (no silent overwrite), and
+the dependency list is copied on add.
+"""
+
+
+def _person(value):
+    return value.strip().casefold() if isinstance(value, str) else value
+
+
 class Provenance:
-    def __init__(self): self.nodes={}
-    def add(self,id_,introduced_by,approved_by,depends_on=None):
-        self.nodes[id_]={"by":introduced_by,"approved":approved_by,"deps":depends_on or []}
-    def chain(self,id_,visiting=None,visited=None):
-        visiting=set() if visiting is None else visiting; visited=set() if visited is None else visited
-        if id_ in visiting: return {"status":"PAUSE","reason":"cycle","at":id_}
-        if id_ in visited: return []
-        if id_ not in self.nodes: return {"status":"PAUSE","reason":"missing_dependency","at":id_}
-        visiting.add(id_); out=[id_]
-        for d in self.nodes[id_]["deps"]:
-            sub=self.chain(d,visiting,visited)
-            if isinstance(sub,dict): return sub
-            out+=sub
-        visiting.remove(id_); visited.add(id_)
+    def __init__(self):
+        self.nodes = {}
+
+    def add(self, id_, introduced_by, approved_by, depends_on=None):
+        if id_ in self.nodes:
+            raise ValueError("duplicate provenance id: %r" % (id_,))
+        if depends_on is None:
+            deps = []
+        elif isinstance(depends_on, str):
+            deps = [depends_on]
+        else:
+            deps = list(depends_on)  # copy: later caller mutation must not rewrite history
+        self.nodes[id_] = {"by": introduced_by, "approved": approved_by, "deps": deps}
+
+    def chain(self, id_, visiting=None, visited=None):
+        visiting = set(visiting) if visiting else set()
+        visited = set(visited) if visited else set()
+        out = []
+        stack = [(id_, 0)]  # (node, next dependency index); explicit stack, no recursion
+        while stack:
+            node, index = stack[-1]
+            try:
+                hash(node)
+            except Exception:
+                return {"status": "PAUSE", "reason": "malformed_dependency", "at": repr(node)}
+            if index == 0:
+                if node in visited:
+                    stack.pop()
+                    continue
+                if node in visiting:
+                    return {"status": "PAUSE", "reason": "cycle", "at": node}
+                if node not in self.nodes:
+                    return {"status": "PAUSE", "reason": "missing_dependency", "at": node}
+                record = self.nodes[node]
+                if not isinstance(record, dict):
+                    return {"status": "PAUSE", "reason": "malformed_node", "at": node}
+                approved = record.get("approved")
+                if approved is None or (isinstance(approved, str) and not approved.strip()):
+                    return {"status": "PAUSE", "reason": "unapproved", "at": node}
+                introduced = record.get("by")
+                if introduced not in (None, "") and _person(approved) == _person(introduced):
+                    return {"status": "PAUSE", "reason": "self_approved", "at": node}
+                visiting.add(node)
+                out.append(node)
+            deps = self.nodes[node].get("deps") or []
+            if isinstance(deps, str):
+                deps = [deps]
+            elif not isinstance(deps, (list, tuple)):
+                return {"status": "PAUSE", "reason": "malformed_dependency", "at": node}
+            if index < len(deps):
+                stack[-1] = (node, index + 1)
+                stack.append((deps[index], 0))
+            else:
+                visiting.discard(node)
+                visited.add(node)
+                stack.pop()
         return out

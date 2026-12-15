@@ -5,7 +5,7 @@
 The active owner public key is pinned in [`OWNER_PUBLIC_KEY.txt`](OWNER_PUBLIC_KEY.txt):
 
 ```text
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBCEIul+dKmRm3jbJGyY6RDelPJtlD2oH7OQhg4UScMK johnny-aletheia
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBCEIul+dKmRm3jbJGyY6RDelPJtlD2oH70Qhg4UScMK johnny-aletheia
 ```
 
 Note: previous public key revoked 2026-12-15 passphrase issue. The previous owner public key must no longer be trusted.

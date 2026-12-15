@@ -66,19 +66,19 @@ def check(introduced_by, approved_by):
     return p.status("doc"), p.chain("doc")
 
 
-assert check("alice", "bob")[0]["status"] == "OK"
+assert check("alice", "bob")[0] == "OK"
 
 for bad in [123, 0, True, None, ["bob"], {"name": "bob"}, b"bob", ("bob",), "", "   "]:
     result, _ = check("alice", bad)
-    assert result["status"] == "PAUSE", (bad, result)
+    assert result == "PAUSE", (bad, result)
 
 for bad in [123, 0, False, None, ["alice"], {"name": "alice"}, b"alice", ("alice",), "", "   "]:
     result, _ = check(bad, "bob")
-    assert result["status"] == "PAUSE", (bad, result)
+    assert result == "PAUSE", (bad, result)
 
 assert check("alice", 123)[1]["reason"] == "unapproved"
 assert check(123, "bob")[1]["reason"] == "malformed_introduced_by"
 # Self-approval (including canonicalised spelling) still PAUSEs.
-assert check("alice", " Alice ")[0]["status"] == "PAUSE"
+assert check("alice", " Alice ")[0] == "PAUSE"
 
 print("KIMI FINDINGS TESTS PASS")

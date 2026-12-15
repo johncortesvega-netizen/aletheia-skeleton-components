@@ -15,3 +15,4 @@ jobs:
       - run: python3 test_theorem_trace.py
       - run: python test_gpt_findings.py
       - run: python test_claude_findings.py
+      - run: python3 test_anchor_freshness.py

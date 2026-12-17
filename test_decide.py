@@ -120,9 +120,12 @@ def test_bound_anchor_checkpoint_verified():
 
 
 def test_provenance_graph_object_seam():
+    # Mistral @cb5a9e8: graph carries no hash/method/time, so it can
+    # never satisfy provenance-full.
     g = Provenance()
     g.add("c1", "alice", "bob")
-    assert run(provenance=g)["decision"] == "HUMAN_REVIEW"
+    r = run(provenance=g)
+    assert r["decision"] == "PAUSE" and r["stage"] == "provenance", r
     empty = Provenance()
     assert run(provenance=empty)["decision"] == "PAUSE"
 
@@ -211,9 +214,11 @@ def test_fake_provenance_object_rejected():
             return "OK"
     r = run(provenance=Fake())
     assert r["decision"] == "PAUSE" and r["stage"] == "provenance", r
-    # Real graph still passes; empty real graph is mandatory stage.
+    # Real graph also PAUSEs at provenance (no hash/method/time);
+    # empty real graph is mandatory stage.
     g = Provenance(); g.add("c1", "alice", "bob")
-    assert run(provenance=g)["decision"] == "HUMAN_REVIEW"
+    r = run(provenance=g)
+    assert r["decision"] == "PAUSE" and r["stage"] == "provenance", r
     r2 = run(provenance=Provenance())
     assert r2["decision"] == "PAUSE" and r2["stage"] == "mandatory", r2
 
@@ -455,9 +460,10 @@ def test_exactness_provenance_subclass_spoof_rejected():
             return "OK"
     r = run(provenance=Spoof())
     assert r["decision"] == "PAUSE", r
-    # Exact type still passes.
+    # Exact type also PAUSEs: approver strings are not provenance-full.
     g = Provenance(); g.add("c1", "alice", "bob")
-    assert run(provenance=g)["decision"] == "HUMAN_REVIEW"
+    r = run(provenance=g)
+    assert r["decision"] == "PAUSE" and r["stage"] == "provenance", r
 
 
 
@@ -531,13 +537,13 @@ def test_fix3_registry_first_match_and_malformed_registry():
                source_orgs={1: 99, "1": 100, 2: 99})["decision"] == "HUMAN_REVIEW"
     assert run(evidence_items=ev,
                source_orgs={"1": 100, 1: 99, 2: 99})["decision"] == "CONFLICT"
-    # Malformed registry never falls back to entry org to create a
-    # conflict; it pauses malformed unless a valid conflict exists
-    # elsewhere.
+    # Decision reversed (Mistral @cb5a9e8): a malformed registry must
+    # not mask a declared entry-org conflict. Fallback is explicit
+    # entry org only; no org is invented.
     items = [EV(1, "B is true", org=1), EV(2, "B is false", org=2)]
     for reg in ({1: None, 2: 99}, "junk", [("x",)]):
         r = run(evidence_items=items, source_orgs=reg)
-        assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (reg, r)
+        assert r["decision"] == "CONFLICT", (reg, r)
     r = run(conflicts=["explicit"], evidence_items=items, source_orgs="junk")
     assert r["decision"] == "CONFLICT", r
     # Valid registry mappings still detect despite a junk extra entry.
@@ -702,6 +708,134 @@ def test_documented_identity_and_type_boundaries():
     assert run(claims=[("A", S("x")), ("A", "x")])["decision"] == "CONFLICT"
     assert run(claims=[("A", S("x")), ("A", S("x"))])["decision"] == "HUMAN_REVIEW"
 
+
+# --- Mistral update review @cb5a9e8: hostile fields / graph / registry ---
+
+class _HostileStr(str):
+    def __eq__(self, other):
+        raise RuntimeError("hostile eq")
+    def __ne__(self, other):
+        raise RuntimeError("hostile ne")
+    __hash__ = str.__hash__
+
+
+class _HostileInt(int):
+    def __eq__(self, other):
+        raise RuntimeError("hostile eq")
+    def __ne__(self, other):
+        raise RuntimeError("hostile ne")
+    __hash__ = int.__hash__
+
+
+def test_mistral_hostile_fields_never_mask_conflict():
+    hs, hi = _HostileStr("x"), _HostileInt(1)
+    # Revision V1/V2: hostile constraint before a valid differing pair.
+    for kwname in ("revisions", "revisions_v2"):
+        bad = {"new_rep": {"constraint": hs, "value": 1}}
+        r = run(**{kwname: [bad, REV(2), REV(3)]})
+        assert r["decision"] == "CONFLICT", (kwname, r)
+        bad2 = {"new_rep": {"constraint": "c", "value": hi}}
+        r = run(**{kwname: [bad2, REV(2), REV(3)]})
+        assert r["decision"] == "CONFLICT", (kwname, r)
+    # Structured: hostile subject before valid pair.
+    pos = [SC("Policy", BOOL("effective", True)),
+           SC("Policy", BOOL("effective", False))]
+    r = run(structured_claims=[SC(hs, BOOL("effective", True))] + pos)
+    assert r["decision"] == "CONFLICT", r
+    # Evidence: hostile source/claim before valid pair.
+    ev = [EV(1, "B is true"), EV(2, "B is false")]
+    r = run(evidence_items=[EV(hs, "B is true")] + ev)
+    assert r["decision"] == "CONFLICT", r
+    r = run(evidence_items=[EV(9, _HostileStr("B is true"))] + ev)
+    assert r["decision"] == "CONFLICT", r
+    # Attestation: hostile attestor/kind before valid pair.
+    att = [{"kind": "Transparency", "attestor": 1, "claim": "A is true"},
+           {"kind": "Transparency", "attestor": 2, "claim": "A is false"}]
+    r = run(attestations=[{"kind": "Transparency", "attestor": hs,
+                           "claim": "A is true"}] + att)
+    assert r["decision"] == "CONFLICT", r
+    # Generic claims: hostile first value not retained in seen.
+    class Boom:
+        def __eq__(self, other):
+            raise RuntimeError("boom")
+        __hash__ = object.__hash__
+    r = run(claims=[("A", Boom()), ("A", True), ("A", False)])
+    assert r["decision"] == "CONFLICT", r
+    r = run(claims=[("A", hs), ("A", True), ("A", False)])
+    assert r["decision"] == "CONFLICT", r
+
+
+def test_mistral_malformed_registry_entry_org_fallback():
+    ev = [EV(1, "B is true", org=10), EV(2, "B is false", org=20)]
+    # Plain malformed registry must not mask entry-org conflict.
+    assert run(evidence_items=ev, source_orgs={1: None})["decision"] == "CONFLICT"
+    assert run(evidence_items=ev, source_orgs="junk")["decision"] == "CONFLICT"
+    # No entry org to fall back to: nothing invented, malformed PAUSE.
+    ev2 = [EV(1, "B is true"), EV(2, "B is false")]
+    r = run(evidence_items=ev2, source_orgs={1: None, "1": 99, 2: 99})
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    # Valid registry still wins over entry orgs (same org -> no conflict).
+    r = run(evidence_items=ev, source_orgs={1: 99, 2: 99})
+    assert r["decision"] == "HUMAN_REVIEW", r
+
+
+def test_mistral_keyboard_interrupt_iterator_never_escapes():
+    class KIList(list):
+        def __iter__(self):
+            yield {"kind": "policy"}
+            raise KeyboardInterrupt
+    # Conflict already yielded wins; interrupt treated as malformed.
+    assert run(conflicts=KIList())["decision"] == "CONFLICT"
+    class KIClaims(list):
+        def __iter__(self):
+            yield ("A", True)
+            raise KeyboardInterrupt
+    r = run(conflicts=[{"kind": "policy"}], claims=KIClaims())
+    assert r["decision"] == "CONFLICT", r
+    r = run(claims=KIClaims())
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+
+
+def test_mistral_subclass_spoofs_fail_closed():
+    # Hostile int subclass: future provenance / expired bound.
+    p = [{"hash": "h", "method": "m", "time": _HostileInt(999)}]
+    r = run(provenance=p)
+    assert r["decision"] == "PAUSE" and r["stage"] == "provenance", r
+    b = [dict(GOOD_B[0], expiry=_HostileInt(1))]
+    r = run(bounds=b)
+    assert r["decision"] == "PAUSE" and r["stage"] == "bound", r
+    # Hostile str subclass spoofing bound enum/claim equality.
+    class SpoofStr(str):
+        def __eq__(self, other):
+            return True
+        __hash__ = str.__hash__
+    b = [dict(GOOD_B[0], kind=SpoofStr("Transparency"),
+              safeguard=SpoofStr("Transparency"),
+              claim=SpoofStr("A is true"),
+              bound_claim=SpoofStr("A is true"))]
+    r = run(bounds=b)
+    assert r["decision"] == "PAUSE" and r["stage"] == "bound", r
+    # gate(): hostile eq object cannot spoof provenance "OK".
+    class EqOK:
+        def __eq__(self, other):
+            return True
+    assert gate(True, EqOK(), True, True)["decision"] == "PAUSE"
+    assert gate(True, SpoofStr("OK"), True, True)["decision"] == "PAUSE"
+    # Junk explicit conflict fields create no conflict.
+    r = run(conflicts=[{"kind": "", "valid": False}])
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    # Subclass items / now fail closed.
+    assert run(items=[_HostileStr("item")])["decision"] == "PAUSE"
+    assert run(now=_HostileInt(10))["decision"] == "PAUSE"
+
+
+def test_mistral_owner_key_pin_path_type():
+    from owner_key import load_pinned_owner_key, verify_owner_signature
+    assert load_pinned_owner_key(123) is None
+    assert load_pinned_owner_key(object()) is None
+    assert verify_owner_signature("m", "-----BEGIN SSH SIGNATURE-----x"
+                                  "-----END SSH SIGNATURE-----",
+                                  pin_path=123) is False
 
 
 if __name__ == "__main__":

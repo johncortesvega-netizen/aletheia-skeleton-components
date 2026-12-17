@@ -9,7 +9,10 @@ gate; provenance must be exactly "OK".
 def gate(registry_receipt_ok, provenance_status, anchor_verified, custody_manifest_ok):
     checks = {
         "registry": registry_receipt_ok is True,
-        "provenance": provenance_status == "OK",
+        # Exact str only: a hostile __eq__ object must not spoof "OK"
+        # (Mistral BROKE @cb5a9e8).
+        "provenance": type(provenance_status) is str
+                      and provenance_status == "OK",
         "anchor": anchor_verified is True,
         "custody": custody_manifest_ok is True,
     }
@@ -62,19 +65,101 @@ def _seq_entries(v):
     try:
         for entry in v:
             entries.append(entry)
-    except Exception:
+    except BaseException:
+        # Decision (Mistral @cb5a9e8): a hostile iterator raising
+        # KeyboardInterrupt/SystemExit is treated as malformed
+        # input, entries already yielded preserved. Trade-off:
+        # a genuine operator interrupt arriving exactly during
+        # this narrow iteration is also swallowed into PAUSE/
+        # CONFLICT; decide()'s never-raises, conflict-first
+        # contract wins over interrupt propagation here.
         return entries, True
     return entries, False
 
 
-def _valid_conflict_entry(c):
-    """Explicit conflict entries must carry content: a non-empty dict
-    or a non-empty string. Junk ([None], [False], [0], [""], [[]],
-    [{}], [object()]) is malformed, never a conflict."""
-    if isinstance(c, dict):
-        return bool(c)
-    return isinstance(c, str) and bool(c.strip())
+# --- Exact-type helpers (Mistral BROKE @cb5a9e8) ---------------------------
+# isinstance() admits subclasses whose __eq__/__ne__/strip/casefold can
+# raise or lie, masking valid conflicts and spoofing bound/provenance
+# fields. Every decide() field is therefore exact-type checked; parsed
+# detector tuples contain only plain str/int/bool, so pair comparisons
+# cannot invoke caller code. Per-pair isolation below is defence in depth.
 
+def _is_str(v):
+    return type(v) is str
+
+
+def _is_dict(v):
+    return type(v) is dict
+
+
+def _plain_value(v, _depth=0):
+    """Sanitize a generic claim value to a plain comparable form, or
+    raise ValueError. Exact builtin scalars/containers only, except
+    str/int/float/bool subclasses, which are converted to their plain
+    value tagged by type identity (preserving the documented
+    declared-type-change semantics without invoking subclass code).
+    Arbitrary objects / hostile __eq__ are malformed and never stored,
+    so they cannot mask a later valid pair."""
+    if _depth > 32:
+        raise ValueError("too deep")
+    t = type(v)
+    if v is None or t is bool:
+        return (t, v)
+    if t is int:
+        return (t, v)
+    if t is float:
+        if not math.isfinite(v):
+            raise ValueError("non-finite")
+        return (t, v + 0.0)  # -0.0 == 0.0, documented
+    if t is str:
+        return (t, v)
+    if t is bytes:
+        return (t, v)
+    if issubclass(t, bool):  # unreachable in CPython, kept explicit
+        return (t, bool(v))
+    if issubclass(t, str):
+        return (t, bytes(v, "utf-8").decode("utf-8"))
+    if issubclass(t, int):
+        return (t, int.__int__(v))
+    if issubclass(t, float):
+        f = float.__float__(v)
+        if not math.isfinite(f):
+            raise ValueError("non-finite")
+        return (t, f + 0.0)
+    if t is list or t is tuple:
+        return (t, tuple(_plain_value(x, _depth + 1) for x in v))
+    if t is dict:
+        return (t, frozenset(
+            (_plain_value(k, _depth + 1), _plain_value(val, _depth + 1))
+            for k, val in v.items()))
+    if t is set or t is frozenset:
+        return (t, frozenset(_plain_value(x, _depth + 1) for x in v))
+    raise ValueError("non-plain claim value")
+
+
+def _valid_conflict_entry(c):
+    """Explicit conflict entries must carry content: a non-empty exact
+    str, or a non-empty exact dict with exact non-empty str keys and
+    plain values. Junk fields do not create a conflict: a dict whose
+    "kind" is present must name a non-empty kind, and "valid": False
+    is not a conflict (Mistral: {"kind": "", "valid": False})."""
+    if type(c) is str:
+        return bool(c.strip())
+    if type(c) is not dict or not c:
+        return False
+    try:
+        for k, v in c.items():
+            if type(k) is not str or not k.strip():
+                return False
+            _plain_value(v)
+        if "kind" in c and (type(c["kind"]) is not str
+                            or not c["kind"].strip()):
+            return False
+        if c.get("valid") is False:
+            return False
+    except BaseException:
+        return False
+    return True
 
 def _strict_value_equal(a, b):
     """Type-strict equality for generic claim values (Mistral finding
@@ -140,7 +225,7 @@ def _detect_explicit_conflicts(conflicts):
                 found.append(c)
             else:
                 malformed = True
-        except Exception:
+        except BaseException:
             malformed = True
     return found, malformed
 
@@ -159,26 +244,29 @@ def _detect_generic_claims(claims):
     found, seen = [], {}
     for c in entries:
         try:
-            if isinstance(c, dict):
+            if type(c) is dict:
                 if "value" not in c:
                     malformed = True
                     continue
                 subject, value = c.get("subject"), c.get("value")
-            elif isinstance(c, (list, tuple)) and len(c) == 2:
+            elif type(c) in (list, tuple) and len(c) == 2:
                 subject, value = c
             else:
                 malformed = True
                 continue
-            if not isinstance(subject, str) or not subject.strip():
+            if type(subject) is not str or not subject.strip():
                 malformed = True
                 continue
+            # Sanitize before storing: hostile values are malformed
+            # and never retained in seen (Mistral masking BROKE).
+            plain = _plain_value(value)
             key = subject.strip().casefold()
-            if key in seen and not _strict_value_equal(seen[key], value):
+            if key in seen and seen[key] != plain:
                 found.append({"subject": subject,
-                              "values": [seen[key], value]})
+                              "values": [seen[key], plain]})
             else:
-                seen[key] = value
-        except Exception:
+                seen[key] = plain
+        except BaseException:
             malformed = True
     return found, malformed
 
@@ -196,7 +284,7 @@ def _detect_conflict(claims, conflicts):
                     (_detect_generic_claims, claims)):
         try:
             hits, bad = fn(arg)
-        except Exception:
+        except BaseException:
             hits, bad = [], True
         found.extend(hits)
         malformed = malformed or bad
@@ -228,11 +316,9 @@ def _claims_contradict_general(c1, c2):
 def _valid_id(v):
     """Declared identifier: non-empty string or non-negative int
     (Lean SourceId/AttestorId/OrgId are Nat wrappers). Bool excluded."""
-    if isinstance(v, bool):
-        return False
-    if isinstance(v, int):
+    if type(v) is int:
         return v >= 0
-    return isinstance(v, str) and bool(v.strip())
+    return type(v) is str and bool(v.strip())
 
 
 _MAX_ID_DIGITS = 18
@@ -252,7 +338,7 @@ def _id_key(v):
     strip+casefold ("OrgA"/"orga"/" Bob " same; casefold also maps
     "stra\u00dfe" = "STRASSE", documented). Int ids key by value, so
     huge ints never hit int-to-str digit limits."""
-    if isinstance(v, int) and not isinstance(v, bool):
+    if type(v) is int:
         return ("id", v)
     s = v.strip().casefold()
     if s.isascii() and s.isdigit() and len(s) <= _MAX_ID_DIGITS:
@@ -263,20 +349,20 @@ def _id_key(v):
 def _valid_nat(v):
     """Lean Nat field: int only (bool excluded, float rejected even
     when integral, e.g. 2.5/2.0 are malformed, not Nat values)."""
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    return type(v) is int and v >= 0
 
 
 def _parse_rep(v):
     """Representation3 / ClaimedReality: {"constraint": str, "value": Nat}
     (also claimedConstraint/claimedValue keys, or a 2-tuple)."""
-    if isinstance(v, (list, tuple)) and len(v) == 2:
+    if type(v) in (list, tuple) and len(v) == 2:
         constraint, value = v
-    elif isinstance(v, dict):
+    elif type(v) is dict:
         constraint = v.get("constraint", v.get("claimedConstraint"))
         value = v.get("value", v.get("claimedValue"))
     else:
         return None
-    if not isinstance(constraint, str):
+    if type(constraint) is not str:
         return None  # empty constraint is a valid Lean string
     if not _valid_nat(value):
         return None
@@ -295,9 +381,9 @@ def _detect_revision_conflict(revisions, kind):
     for r in entries:
         try:
             rep = None
-            if isinstance(r, dict):
+            if type(r) is dict:
                 rep = _parse_rep(r.get("new_rep", r.get("newRep")))
-        except Exception:
+        except BaseException:
             rep = None
         if rep is None:
             malformed = True
@@ -305,30 +391,35 @@ def _detect_revision_conflict(revisions, kind):
             reps.append(rep)
     for i, a in enumerate(reps):
         for b in reps[i + 1:]:
-            if a != b:
+            try:
+                differ = a != b
+            except BaseException:
+                malformed = True
+                continue
+            if differ:
                 return [{"kind": kind, "new_reps": [a, b]}], malformed
     return [], malformed
 
 
 def _parse_structured_claim(c):
-    if not isinstance(c, dict):
+    if type(c) is not dict:
         return None
     subject, scope = c.get("subject"), c.get("scope")
     start, fin = c.get("start"), c.get("fin")
     kind = c.get("kind")
     # Empty subject/scope are valid Lean strings; exact equality decides.
-    if not isinstance(subject, str) or not isinstance(scope, str):
+    if type(subject) is not str or type(scope) is not str:
         return None
     if not _valid_nat(start) or not _valid_nat(fin):  # inverted interval allowed: Lean overlap a.start<=b.fin && b.start<=a.fin decides
         return None
-    if not isinstance(kind, dict):
+    if type(kind) is not dict:
         return None
     ktype = kind.get("type")
     if ktype == "bool":
         pred, val = kind.get("predicate"), kind.get("value")
-        if not isinstance(pred, str):  # empty predicate is a Lean string
+        if type(pred) is not str:  # empty predicate is a Lean string
             return None
-        if not isinstance(val, bool):
+        if type(val) is not bool:
             return None
         parsed_kind = ("bool", pred, val)
     elif ktype in ("gt", "lt"):
@@ -369,7 +460,7 @@ def _detect_structured_conflict(structured_claims):
     for c in entries:
         try:
             p = _parse_structured_claim(c)
-        except Exception:
+        except BaseException:
             p = None
         if p is None:
             malformed = True
@@ -377,7 +468,12 @@ def _detect_structured_conflict(structured_claims):
             parsed.append(p)
     for i, a in enumerate(parsed):
         for b in parsed[i + 1:]:
-            if _structured_contradict(a, b):
+            try:
+                hit = _structured_contradict(a, b)
+            except BaseException:
+                malformed = True
+                continue
+            if hit:
                 return [{"kind": "structured", "claims": [a, b]}], malformed
     return [], malformed
 
@@ -388,11 +484,14 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
     source_orgs is supplied it is the registry (Lean alias map):
     strict first canonical mapping wins -- later duplicates are
     ignored entirely, even malformed ones -- entry "org" is
-    ignored, unmapped source falls back to itself, and a source
-    whose first registry entry is malformed is excluded
-    (malformed reported, no fallback-created conflict).
-    A non-dict source_orgs taints this detector: PAUSE malformed
-    unless a valid conflict exists elsewhere. Decided: an empty
+    ignored, unmapped source falls back to itself.
+    A non-dict source_orgs is malformed, but does not erase declared
+    entry orgs: detection falls back to explicit entry "org" only
+    (never to the source itself, so no org is invented), malformed
+    still reported if no conflict is found. Same fallback when a
+    source's registry entry is malformed or was never yielded by a
+    hostile registry (Mistral @cb5a9e8: plain malformed registry
+    masked an entry-org conflict). Decided: an empty
     dict {} means no registry supplied (same as None), so entry
     "org" is the fallback, then the source itself; an explicitly
     empty alias map does not silently discard declared entry orgs."""
@@ -401,20 +500,25 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
     malformed = False
     org_map, bad_keys = {}, set()
     registry_incomplete = False
+    registry_broken = False
     registry_supplied = source_orgs is not None
     if registry_supplied:
         if not isinstance(source_orgs, dict):
-            return [], True
+            malformed = True
+            registry_supplied = False
+            registry_broken = True
+            source_orgs = None
         # Partial-preserving items iteration: a hostile dict whose
         # items() raises mid-way keeps mappings already yielded.
         items, items_malformed = [], False
-        try:
-            for item in source_orgs.items():
-                items.append(item)
-        except Exception:
-            items_malformed = True
-        if not items and not items_malformed:
-            registry_supplied = False  # {} = no registry supplied
+        if isinstance(source_orgs, dict):
+            try:
+                for item in source_orgs.items():
+                    items.append(item)
+            except BaseException:
+                items_malformed = True
+            if not items and not items_malformed:
+                registry_supplied = False  # {} = no registry supplied
         malformed = malformed or items_malformed
         registry_incomplete = items_malformed
         for item in items:
@@ -432,7 +536,7 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
                 else:
                     malformed = True
                     bad_keys.add(key)
-            except Exception:
+            except BaseException:
                 malformed = True
                 if key is not None and key not in org_map:
                     bad_keys.add(key)
@@ -445,11 +549,11 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
     parsed = []
     for e in entries:
         try:
-            if not isinstance(e, dict):
+            if type(e) is not dict:
                 malformed = True
                 continue
             source, claim, time = e.get("source"), e.get("claim"), e.get("time")
-            if not _valid_id(source) or not isinstance(claim, str) \
+            if not _valid_id(source) or type(claim) is not str \
                     or not claim.strip() or not _valid_nat(time):
                 malformed = True
                 continue
@@ -458,24 +562,36 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
                 malformed = True
                 continue
             skey = _id_key(source)
-            if registry_supplied:
-                if skey in bad_keys:
-                    malformed = True
-                    continue  # malformed registry entry: no fallback
-                if registry_incomplete and skey not in org_map:
-                    # Mapping never yielded by the hostile registry:
-                    # unknown, excluded rather than fallback-conflicting.
-                    malformed = True
+            if registry_supplied and skey in org_map:
+                org_key = org_map[skey]
+            elif registry_supplied and (skey in bad_keys
+                                        or registry_incomplete):
+                # Malformed / never-yielded registry mapping must not
+                # mask a declared entry-org conflict; fall back to
+                # explicit entry org only, invent nothing.
+                malformed = True
+                if org is None:
                     continue
-                org_key = org_map.get(skey, skey)
+                org_key = _id_key(org)
+            elif registry_broken:
+                if org is None:
+                    continue
+                org_key = _id_key(org)
+            elif registry_supplied:
+                org_key = skey  # unmapped: falls back to itself
             else:
                 org_key = _id_key(org) if org is not None else skey
             parsed.append((org_key, claim))
-        except Exception:
+        except BaseException:
             malformed = True
     for i, (org_a, claim_a) in enumerate(parsed):
         for org_b, claim_b in parsed[i + 1:]:
-            if org_a != org_b and _claims_contradict_general(claim_a, claim_b):
+            try:
+                hit = org_a != org_b and _claims_contradict_general(claim_a, claim_b)
+            except BaseException:
+                malformed = True
+                continue
+            if hit:
                 return [{"kind": "evidence",
                          "claims": [claim_a, claim_b]}], malformed
     return [], malformed
@@ -501,27 +617,32 @@ def _detect_attestation_conflict(attestations):
     parsed = []
     for a in entries:
         try:
-            if not isinstance(a, dict):
+            if type(a) is not dict:
                 malformed = True
                 continue
             kind, attestor = a.get("kind"), a.get("attestor")
             claim = a.get("claim", a.get("evidence_claim"))
-            if claim is None and isinstance(a.get("evidence"), dict):
+            if claim is None and type(a.get("evidence")) is dict:
                 claim = a["evidence"].get("claim")
             # str type-check before set membership: unhashable kind
             # ([]/{}) is malformed, never a TypeError abort.
-            if not isinstance(kind, str) or kind not in _SAFEGUARD_KINDS \
+            if type(kind) is not str or kind not in _SAFEGUARD_KINDS \
                     or not _valid_id(attestor) \
-                    or not isinstance(claim, str) or not claim.strip():
+                    or type(claim) is not str or not claim.strip():
                 malformed = True
                 continue
             parsed.append((kind, _id_key(attestor), claim))
-        except Exception:
+        except BaseException:
             malformed = True
     for i, (kind_a, att_a, claim_a) in enumerate(parsed):
         for kind_b, att_b, claim_b in parsed[i + 1:]:
-            if kind_a == kind_b and att_a != att_b and \
-                    _claims_contradict_general(claim_a, claim_b):
+            try:
+                hit = kind_a == kind_b and att_a != att_b and \
+                    _claims_contradict_general(claim_a, claim_b)
+            except BaseException:
+                malformed = True
+                continue
+            if hit:
                 return [{"kind": "attestation", "attestation_kind": kind_a,
                          "claims": [claim_a, claim_b]}], malformed
     return [], malformed
@@ -536,10 +657,10 @@ def _detect_policy_effect_conflict(policy, effect):
         return [], True
     try:
         claimed = _parse_rep(policy.get("claimed", policy)
-                             if isinstance(policy, dict) else policy)
+                             if type(policy) is dict else policy)
         rep = _parse_rep(effect.get("rep", effect)
-                         if isinstance(effect, dict) else effect)
-    except Exception:
+                         if type(effect) is dict else effect)
+    except BaseException:
         return [], True  # hostile dict: malformed, masks nothing
     if claimed is None or rep is None:
         return [], True
@@ -568,7 +689,7 @@ def _detect_all_conflicts_a61(evidence_items, structured_claims,
             (_detect_policy_effect_conflict, (policy, effect))):
         try:
             hits, bad = fn(*args)
-        except Exception:
+        except BaseException:
             hits, bad = [], True
         found.extend(hits)
         malformed = malformed or bad
@@ -581,7 +702,7 @@ def _is_provenance_graph(v):
     is unavailable, graph objects fail closed."""
     try:
         from provenance import Provenance
-    except Exception:
+    except BaseException:
         return False
     # Strict type, not isinstance: a Provenance subclass overriding
     # status()/nodes must not spoof the seam (trust-boundary fix).
@@ -591,27 +712,26 @@ def _is_provenance_graph(v):
 def _provenance_full_ok(provenance, now):
     """Mirror Lean provenanceV2IsValidFull for every entry: auth present
     with non-empty hash and method, entry time and auth time <= now.
-    A real Provenance graph instance is accepted via its status()
-    seam (partial: approver strings only, no hash/method/time).
-    Duck-typed fakes with status()/nodes are rejected."""
+    A Provenance graph carries approver strings only -- no hash,
+    method or time -- so it can never satisfy provenance-full and
+    PAUSEs here (Mistral BROKE @cb5a9e8: graph reached
+    HUMAN_REVIEW). Duck-typed fakes/subclasses likewise rejected.
+    Callers must supply provenance entries with hash/method/time."""
     if _is_provenance_graph(provenance):
-        try:
-            return provenance.status() == "OK" and bool(provenance.nodes)
-        except Exception:
-            return False
+        return False
     entries = _seq(provenance)
     if not entries:
         return False
     for p in entries:
-        if not isinstance(p, dict):
+        if type(p) is not dict:
             return False
         auth = p.get("auth", p)
-        if not isinstance(auth, dict):
+        if type(auth) is not dict:
             return False
         h, m = auth.get("hash"), auth.get("method")
-        if not isinstance(h, str) or not h.strip():
+        if type(h) is not str or not h.strip():
             return False
-        if not isinstance(m, str) or not m.strip():
+        if type(m) is not str or not m.strip():
             return False
         t = p.get("time")
         at = auth.get("time") if auth is not p else t
@@ -621,9 +741,9 @@ def _provenance_full_ok(provenance, now):
             return False
         intro, appr = p.get("introduced_by"), p.get("approved_by")
         if intro is not None or appr is not None:
-            if not isinstance(intro, str) or not intro.strip():
+            if type(intro) is not str or not intro.strip():
                 return False
-            if not isinstance(appr, str) or not appr.strip():
+            if type(appr) is not str or not appr.strip():
                 return False
             if intro.strip().casefold() == appr.strip().casefold():
                 return False
@@ -639,7 +759,7 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
     if not entries:
         return False
     for b in entries:
-        if not isinstance(b, dict):
+        if type(b) is not dict:
             return False
         # All fields required: no tautological defaults. Deleting
         # safeguard/bound_claim/revoked must fail, not self-match.
@@ -649,18 +769,18 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
             return False
         kind, safeguard = b.get("kind"), b.get("safeguard")
         claim, bound_claim = b.get("claim"), b.get("bound_claim")
-        if not isinstance(bound_claim, str) or not bound_claim.strip():
+        if type(bound_claim) is not str or not bound_claim.strip():
             return False
         # Bound kind/safeguard are Lean SafeguardKind: enum-checked
         # (str type-check first; junk "Banana" fails, unhashable too).
-        if not isinstance(kind, str) or kind not in _SAFEGUARD_KINDS:
+        if type(kind) is not str or kind not in _SAFEGUARD_KINDS:
             return False
-        if not isinstance(safeguard, str) \
+        if type(safeguard) is not str \
                 or safeguard not in _SAFEGUARD_KINDS:
             return False
         if kind != safeguard:
             return False
-        if not isinstance(claim, str) or not claim.strip():
+        if type(claim) is not str or not claim.strip():
             return False
         if claim != bound_claim:
             return False
@@ -672,9 +792,9 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
         if t > now or not now < exp:
             return False
         attestor, claimant = b.get("attestor"), b.get("claimant")
-        if not isinstance(attestor, str) or not attestor.strip():
+        if type(attestor) is not str or not attestor.strip():
             return False
-        if not isinstance(claimant, str) or not claimant.strip():
+        if type(claimant) is not str or not claimant.strip():
             return False
         if attestor.strip().casefold() == claimant.strip().casefold():
             return False
@@ -682,11 +802,15 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
         if cp is not None:
             try:
                 from anchor import verify_anchor
-            except Exception:
+            except BaseException:
                 return False
             key = b.get("witness_key", witness_key)
             ledger = b.get("expected_ledger", expected_ledger)
-            if verify_anchor(cp, key, ledger, now=now) is not True:
+            try:
+                verified = verify_anchor(cp, key, ledger, now=now)
+            except BaseException:
+                return False
+            if verified is not True:
                 return False
     return True
 
@@ -720,7 +844,7 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         # only when no conflict was found.
         try:
             found, malformed = _detect_conflict(claims, conflicts)
-        except Exception:
+        except BaseException:
             found, malformed = None, True
         det_found, det_malformed = _detect_all_conflicts_a61(
             evidence_items, structured_claims, attestations, revisions,
@@ -744,15 +868,20 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         # non-empty string; junk items fail closed here.
         items_l, prov_l, bounds_l = _seq(items), _seq(provenance), _seq(bounds)
         prov_graph = _is_provenance_graph(provenance)
-        prov_attempt = (hasattr(provenance, "status")
-                        and hasattr(provenance, "nodes"))
         items_ok = bool(items_l) and all(
-            isinstance(i, str) and i.strip() for i in items_l)
-        # Empty real graph = empty provenance = mandatory, same as [].
-        prov_present = bool(prov_l) or prov_attempt or (
-            prov_graph and bool(getattr(provenance, "nodes", None)))
-        if prov_graph and not getattr(provenance, "nodes", None):
-            prov_present = False
+            type(i) is str and i.strip() for i in items_l)
+        # Non-empty graph is present but fails provenance-full (no
+        # hash/method/time); empty graph = mandatory, same as [].
+        # No hasattr duck-typing: hostile __getattr__ never invoked.
+        prov_nodes = provenance.nodes if prov_graph else None
+        if prov_l is not None:
+            prov_present = bool(prov_l)
+        elif prov_graph:
+            prov_present = type(prov_nodes) is dict and bool(prov_nodes)
+        else:
+            # Present but not a list/graph (fake, junk): mandatory is
+            # satisfied, provenance-full stage rejects it.
+            prov_present = provenance is not None
         if not items_ok or not bounds_l or not prov_present:
             return {"decision": "PAUSE", "stage": "mandatory",
                     "reason": "items (non-empty strings), provenance "
@@ -775,6 +904,6 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         return {"decision": "HUMAN_REVIEW", "stage": "delegate",
                 "reason": "all stages passed; human review required",
                 "evidence": None}
-    except Exception:
+    except BaseException:
         return {"decision": "PAUSE", "stage": "malformed",
                 "reason": "malformed input", "evidence": None}

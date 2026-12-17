@@ -47,10 +47,20 @@ def _read_ssh_string(data, offset):
 
 def load_pinned_owner_key(pin_path=None):
     """Return the pinned key blob, or None if the pin is missing/malformed."""
-    path = DEFAULT_PIN_PATH if pin_path is None else Path(pin_path)
+    # Exact str/Path only: pin_path=123 (or a hostile Path/str
+    # subclass) returns None/False, never raises (Mistral @cb5a9e8,
+    # documented "any error returns False").
+    if pin_path is None:
+        path = DEFAULT_PIN_PATH
+    elif type(pin_path) is str:
+        path = Path(pin_path)
+    elif type(pin_path) is Path:
+        path = pin_path
+    else:
+        return None
     try:
         text = path.read_text(encoding="ascii")
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, ValueError):
         return None
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) != 1:
@@ -77,9 +87,12 @@ def load_pinned_owner_key(pin_path=None):
 
 
 def _as_bytes(value):
-    if isinstance(value, str):
+    # Exact types only: subclass __eq__/encode tricks fail closed.
+    if type(value) is str:
         return value.encode("utf-8")
-    if isinstance(value, (bytes, bytearray)):
+    if type(value) is bytes:
+        return value
+    if type(value) is bytearray:
         return bytes(value)
     return None
 
@@ -128,6 +141,6 @@ def verify_owner_signature(message, signature, pin_path=None):
                 timeout=10,
                 check=False,
             )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return False
     return result.returncode == 0

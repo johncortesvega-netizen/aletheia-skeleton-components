@@ -1388,6 +1388,61 @@ def test_set_marker_collision_and_subclass_dict_keys():
     assert r["decision"] == "CONFLICT" and calls[0] == 0, (r, calls)
     _json.dumps(r, allow_nan=False)  # receipts strict JSON
 
+def test_forged_internal_forms_and_key_dag():
+    # Mistral BROKE @00be338: forged _SnapshotKey/_SnapshotSet with
+    # hostile str-subclass fields ran encode() during decide() and
+    # cleared evidence before its snapshot/re-scan, masking a valid
+    # conflict to PAUSE. Exact field types are now validated before
+    # any method call; forged forms are malformed, fields unread.
+    import recovery_gate as g
+    import time as _time
+    evidence = [EV(1, "B is true"), EV(2, "B is false")]
+    calls = [0]
+
+    class H(str):
+        def encode(self, *a, **kw):
+            calls[0] += 1
+            evidence.clear()
+            return str.encode(self, *a, **kw)
+
+    key = g._SnapshotKey(H("digest"), H("tag"))
+    r = run(claims=[("A", {key: 1})], evidence_items=evidence)
+    assert r["decision"] == "CONFLICT" and calls[0] == 0, (r, calls)
+    assert len(evidence) == 2
+    # Forged set kind, oversized elems, evidence over node budget
+    # (streaming re-scan path): same, no caller code, CONFLICT.
+    evidence = [EV(1, "B is true")] * 40000 + [EV(2, "B is false")]
+    calls[0] = 0
+    forged = g._SnapshotSet(H("set"), list(range(1001)))
+    r = run(claims=[("A", forged)], evidence_items=evidence)
+    assert r["decision"] == "CONFLICT" and calls[0] == 0, (r, calls)
+    assert len(evidence) == 40001
+    # Forged exact-field forms: malformed, never delegate; differing
+    # content still conflicts, identical content PAUSEs.
+    assert run(claims=[("A", g._SnapshotSet("set", [1])),
+                       ("A", g._SnapshotSet("set", [1]))]
+               )["decision"] == "PAUSE"
+    assert run(claims=[("A", g._SnapshotSet("set", [1])),
+                       ("A", g._SnapshotSet("set", [2]))]
+               )["decision"] == "CONFLICT"
+    assert run(claims=[("A", {g._SnapshotKey("d1", "t"): 1}),
+                       ("A", {g._SnapshotKey("d1", "t"): 1})]
+               )["decision"] == "PAUSE"
+    assert run(claims=[("A", {g._SnapshotKey("d1", "t"): 1}),
+                       ("A", {g._SnapshotKey("d2", "t"): 1})]
+               )["decision"] == "CONFLICT"
+    # Subclassed key DAG: digest memoized by identity, linear not
+    # 3*2**depth (depth 22 timed out at 5s before the fix).
+    class T(tuple):
+        pass
+    x = T((1, 2))
+    for _ in range(22):
+        x = T((x, x))
+    t0 = _time.time()
+    r = run(claims=[("A", {x: 1}), ("A", {x: 2})])
+    assert r["decision"] == "CONFLICT", r
+    assert _time.time() - t0 < 2.0, _time.time() - t0
+
 
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

@@ -67,6 +67,8 @@ _MAX_DEPTH = 32
 _MAX_STR = 65536
 _MAX_BYTES = 65536
 _MAX_INT_BITS = 4096
+_MAX_DIGEST_MEMO = 250000  # distinct containers memoized per digest
+_INTERNAL = object()  # token marking snapshot-created internal forms
 
 
 class _SnapshotSet:
@@ -77,11 +79,12 @@ class _SnapshotSet:
     CONFLICT (Mistral BROKE @692d7ee). An exact internal type
     cannot be produced by input data; a forged instance passed in
     directly is flagged malformed by _snapshot."""
-    __slots__ = ("kind", "elems")
+    __slots__ = ("kind", "elems", "_token")
 
-    def __init__(self, kind, elems):
+    def __init__(self, kind, elems, _token=None):
         self.kind = kind
         self.elems = elems
+        self._token = _token
 
 
 class _SnapshotKey:
@@ -92,19 +95,47 @@ class _SnapshotKey:
     string tag discarded content, masking key conflicts to PAUSE
     (Mistral BROKE @692d7ee). Hash/eq are ours over plain strings;
     caller __hash__ is never invoked."""
-    __slots__ = ("digest", "tag")
+    __slots__ = ("digest", "tag", "_token")
 
-    def __init__(self, digest, tag):
+    def __init__(self, digest, tag, _token=None):
         self.digest = digest
         self.tag = tag
+        self._token = _token
 
     def __hash__(self):
-        return hash((_SnapshotKey, self.digest, self.tag))
+        # Forged hostile fields must never be hashed (caller
+        # __hash__ side effect, Mistral @00be338): exact plain
+        # strings only, else identity hash.
+        if type(self.digest) is str and type(self.tag) is str:
+            return hash((_SnapshotKey, self.digest, self.tag))
+        return object.__hash__(self)
 
     def __eq__(self, other):
+        if self is other:
+            return True
         return (type(other) is _SnapshotKey
+                and type(self.digest) is str
+                and type(self.tag) is str
+                and type(other.digest) is str
+                and type(other.tag) is str
                 and self.digest == other.digest
                 and self.tag == other.tag)
+
+
+def _valid_snapshot_key(v):
+    """Exact plain fields only, checked before any method call on
+    them. A forged _SnapshotKey with hostile str-subclass fields
+    ran encode() and cleared a later channel (Mistral @00be338)."""
+    return (type(v.digest) is str and type(v.tag) is str
+            and len(v.digest) <= _MAX_STR and len(v.tag) <= _MAX_STR)
+
+
+def _valid_snapshot_set(v):
+    """Exact kind/elems only, before encode()/iteration. A forged
+    _SnapshotSet with hostile kind ran encode() during digesting
+    and cleared evidence before its re-scan (Mistral @00be338)."""
+    return (type(v.kind) is str and v.kind in ("set", "frozenset")
+            and type(v.elems) is list)
 
 
 def _plain_key(k, _depth=0):
@@ -132,7 +163,7 @@ def _type_tag(t):
     return "%s.%s#%x" % (t.__module__, t.__qualname__, id(t))
 
 
-def _snapshot(v, _budget=None, _depth=0):
+def _snapshot(v, _budget=None, _depth=0, _memo=None):
     """(plain_snapshot, malformed). Deep-copies exact containers;
     subclass containers are malformed and recovered from underlying
     storage only -- caller methods are never invoked. Subclass
@@ -147,6 +178,8 @@ def _snapshot(v, _budget=None, _depth=0):
     the budget cannot mask a conflict past it."""
     if _budget is None:
         _budget = [0, False]
+    if _memo is None:
+        _memo = {}  # key-digest memo shared across the channel
     if _budget[1]:
         return None, True
     _budget[0] += 1
@@ -156,8 +189,28 @@ def _snapshot(v, _budget=None, _depth=0):
     if _depth > _MAX_DEPTH:
         return None, True
     t = type(v)
-    if t in (_SnapshotSet, _SnapshotKey):
-        return v, True  # forged internal form: malformed
+    if t is _SnapshotKey:
+        # Forged internal form: malformed. Retain only exact plain
+        # fields (content preserved for conflict comparison);
+        # hostile fields are discarded unread -- no caller method
+        # is ever invoked on them.
+        if _valid_snapshot_key(v):
+            return _SnapshotKey(v.digest, v.tag, _INTERNAL), True
+        return _SnapshotKey("forged-key:%x" % id(v),
+                            _type_tag(t), _INTERNAL), True
+    if t is _SnapshotSet:
+        if _valid_snapshot_set(v):
+            elems, bad = [], True
+            for entry in list.__iter__(v.elems):
+                snap, ebad = _snapshot(entry, _budget, _depth + 1,
+                                       _memo)
+                if _budget[1]:
+                    return _SnapshotSet("set", [], _INTERNAL), True
+                elems.append(snap)
+                bad = bad or ebad
+            return _SnapshotSet(v.kind, elems, _INTERNAL), True
+        return _SnapshotKey("forged-set:%x" % id(v),
+                            _type_tag(t), _INTERNAL), True
     if v is None or t is bool or t is float:
         return v, False
     if t is int:
@@ -178,7 +231,7 @@ def _snapshot(v, _budget=None, _depth=0):
             malformed = True  # soft budget; still copy/scan all
         out = []
         for entry in raw_iter:
-            snap, bad = _snapshot(entry, _budget, _depth + 1)
+            snap, bad = _snapshot(entry, _budget, _depth + 1, _memo)
             if _budget[1]:
                 return [], True  # abandon copy; streaming re-scan
             out.append(snap)
@@ -195,7 +248,7 @@ def _snapshot(v, _budget=None, _depth=0):
             malformed = True
         out = {}
         for i, (k, val) in enumerate(raw_iter):
-            snap_val, bad = _snapshot(val, _budget, _depth + 1)
+            snap_val, bad = _snapshot(val, _budget, _depth + 1, _memo)
             if _budget[1]:
                 return {}, True
             malformed = malformed or bad
@@ -211,7 +264,7 @@ def _snapshot(v, _budget=None, _depth=0):
                 # element must never be hashed -- caller __hash__
                 # could side-effect another channel (buddy Muse
                 # @50925dc) -- so it falls through to the unique tag.
-                snap_key, bad = _snapshot(k, _budget, _depth + 1)
+                snap_key, bad = _snapshot(k, _budget, _depth + 1, _memo)
                 if _budget[1]:
                     return {}, True
                 malformed = malformed or bad
@@ -220,7 +273,7 @@ def _snapshot(v, _budget=None, _depth=0):
                 except BaseException:
                     malformed = True
                     out[_SnapshotKey("identity:%x" % id(k),
-                                     _type_tag(type(k)))] = snap_val
+                                     _type_tag(type(k)), _INTERNAL)] = snap_val
             else:
                 # Subclass/hostile key: never hash it. Preserve
                 # underlying content + type identity as a plain
@@ -229,11 +282,14 @@ def _snapshot(v, _budget=None, _depth=0):
                 # keys conflict instead of collapsing to one tag.
                 malformed = True
                 try:
-                    kdigest, _kbad, _kht = _plain_digest(k, None,
+                    # Memoized by identity: shared subclassed key
+                    # DAGs digest in linear time, not 3*2**depth
+                    # (Mistral @00be338).
+                    kdigest, _kbad, _kht = _plain_digest(k, _memo,
                                                          _depth + 1)
                 except BaseException:
                     kdigest = "identity:%x" % id(k)
-                out[_SnapshotKey(kdigest, _type_tag(type(k)))] = snap_val
+                out[_SnapshotKey(kdigest, _type_tag(type(k)), _INTERNAL)] = snap_val
         return out, malformed
     if isinstance(v, (set, frozenset)):
         malformed = t not in (set, frozenset)
@@ -242,18 +298,18 @@ def _snapshot(v, _budget=None, _depth=0):
             n = set.__len__(v) if is_set else frozenset.__len__(v)
             raw_iter = set.__iter__(v) if is_set else frozenset.__iter__(v)
         except BaseException:
-            return _SnapshotSet("set", []), True
+            return _SnapshotSet("set", [], _INTERNAL), True
         if n > _MAX_ENTRIES:
             malformed = True
         elems = []
         for entry in raw_iter:
-            snap, bad = _snapshot(entry, _budget, _depth + 1)
+            snap, bad = _snapshot(entry, _budget, _depth + 1, _memo)
             if _budget[1]:
-                return _SnapshotSet("set", []), True
+                return _SnapshotSet("set", [], _INTERNAL), True
             elems.append(snap)
             malformed = malformed or bad
         return _SnapshotSet("set" if is_set else "frozenset",
-                            elems), malformed
+                            elems, _INTERNAL), malformed
     # Subclass scalar / arbitrary object: retain reference, detectors
     # exact-type-check before use; generic-claim sanitizer tags it.
     return v, False
@@ -274,9 +330,14 @@ def _json_plain(v, _depth=0, _state=None):
         return {"__truncated__": True}
     t = type(v)
     if t is _SnapshotSet:
+        if not _valid_snapshot_set(v):
+            return {"__forged_snapshot_set__": "%x" % id(v)}
         return [_json_plain(x, _depth + 1, _state)
-                for x in v.elems[:_MAX_ENTRIES]]
+                for x in list.__getitem__(v.elems,
+                                          slice(_MAX_ENTRIES))]
     if t is _SnapshotKey:
+        if not _valid_snapshot_key(v):
+            return {"__forged_snapshot_key__": "%x" % id(v)}
         return {"__snapshot_key__": v.digest, "__key_type__": v.tag}
     if v is None or t is bool:
         return v
@@ -299,7 +360,7 @@ def _json_plain(v, _depth=0, _state=None):
                 break
             if type(k) is str:
                 key = k
-            elif type(k) is _SnapshotKey:
+            elif type(k) is _SnapshotKey and _valid_snapshot_key(k):
                 key = "__snapshot_key_%s" % k.digest
             else:
                 key = "__key_%d_%s" % (i, type(k).__qualname__)
@@ -434,7 +495,10 @@ def _container_kind(v):
     are never hashed."""
     t = type(v)
     if t is _SnapshotSet:
-        return v.kind, list.__len__(v.elems), list.__iter__(v.elems), False
+        if not _valid_snapshot_set(v):
+            return None  # forged hostile fields: non-plain, unread
+        return (v.kind, list.__len__(v.elems),
+                list.__iter__(v.elems), v._token is not _INTERNAL)
     if isinstance(v, list):
         return "list", list.__len__(v), list.__iter__(v), t is not list
     if isinstance(v, tuple):
@@ -468,7 +532,11 @@ def _plain_digest(v, _memo=None, _depth=0):
     import hashlib as _hashlib
     if _depth > _MAX_DEPTH:
         raise ValueError("too deep")
+    if _memo is None:
+        _memo = {}  # identity memo: shared DAGs stay linear
     if type(v) is _SnapshotKey:
+        if not _valid_snapshot_key(v):
+            raise ValueError("forged snapshot key")
         h = _hashlib.sha256()
         h.update(b"snapshot-key\x00" + v.tag.encode() + b"\x00"
                  + v.digest.encode())
@@ -494,7 +562,7 @@ def _plain_digest(v, _memo=None, _depth=0):
     if cont is None:
         raise ValueError("non-plain claim value")
     kind, n, entries, malformed = cont
-    if _memo is not None and id(v) in _memo:
+    if id(v) in _memo:
         digest, bad, height = _memo[id(v)]
         if _depth + height > _MAX_DEPTH:
             raise ValueError("too deep")
@@ -536,8 +604,9 @@ def _plain_digest(v, _memo=None, _depth=0):
         for d in sorted(elem_digests):
             h.update(d)
     digest = h.hexdigest()
-    if _memo is not None:
-        _memo[id(v)] = (digest, malformed, height)
+    if len(_memo) >= _MAX_DIGEST_MEMO:
+        raise ValueError("digest memo budget")
+    _memo[id(v)] = (digest, malformed, height)
     return digest, malformed, height
 
 
@@ -557,8 +626,12 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
         raise ValueError("too deep")
     if _state is None:
         _state = [0]
+    if _memo is None:
+        _memo = {}
     _state[0] += 1
     if type(v) is _SnapshotKey:
+        if not _valid_snapshot_key(v):
+            raise ValueError("forged snapshot key")
         return ({"__type__": "snapshot_key",
                  "value": [v.tag, v.digest]}, True)
     scalar = _scalar_plain(v)

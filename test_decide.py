@@ -1019,7 +1019,7 @@ def test_big_owner_pin_bounded_and_posixpath_and_evidence():
     assert r["decision"] == "CONFLICT", r
     note = r["evidence"][0]["note"]
     # Mega: strict-JSON evidence, no class/tuple objects retained.
-    assert note == {"__type__": "subclass:_HostileStr", "value": "x"}, r["evidence"]
+    assert note["value"] == "x" and note["__type__"].startswith("subclass:") and "_HostileStr#" in note["__type__"], r["evidence"]
     import json as _json
     _json.dumps(r, allow_nan=False)
 
@@ -1156,9 +1156,49 @@ def test_mega_anchor_strict_state_atomic_fifo():
         assert load_pinned_owner_key(fifo) is None
 
 
+def test_next_tuple_key_hash_and_budget_and_qualname():
+    # 1. Tuple dict key containing subclass: caller __hash__ never runs.
+    evidence = [EV(1, "B is true"), EV(2, "B is false")]
+    calls = []
+    class ClearingHashStr(str):
+        def __hash__(self):
+            calls.append(1)
+            evidence.clear()
+            return str.__hash__(self)
+    hostile_claim = ("A", {(ClearingHashStr("x"),): 1})
+    # Dict construction itself hashes the key; reset so only
+    # decide() is measured, and refill the cleared channel.
+    calls.clear()
+    evidence[:] = [EV(1, "B is true"), EV(2, "B is false")]
+    r = run(claims=[hostile_claim], evidence_items=evidence)
+    assert r["decision"] == "CONFLICT", r
+    assert calls == [] and len(evidence) == 2
+    # Plain tuple key control still works, no false conflict.
+    assert run(claims=[("A", {("x", 1): 1}), ("A", {("x", 1): 1})])["decision"] == "HUMAN_REVIEW"
+    # 2. Budget: conflict past soft cap in same channel is found;
+    # over-budget without conflict still PAUSEs.
+    r = run(claims=[("A", 1)] * 1000 + [("A", 2)])
+    assert r["decision"] == "CONFLICT", r
+    r = run(evidence_items=[EV(i, "B is true", org=99) for i in range(1000)]
+            + [EV(9999, "B is false", org=100)])
+    assert r["decision"] == "CONFLICT", r
+    r = run(conflicts=[{"kind": "", "valid": False}] * 1000
+            + [{"kind": "policy"}])
+    assert r["decision"] == "CONFLICT", r
+    assert run(claims=[("A", 1)] * 5000)["decision"] == "PAUSE"
+    # 3. Distinct same-qualname subclasses do not collapse.
+    S1 = type("S", (str,), {})
+    S2 = type("S", (str,), {})
+    assert S1.__qualname__ == S2.__qualname__
+    r = run(claims=[("A", S1("x")), ("A", S2("x"))])
+    assert r["decision"] == "CONFLICT", r
+    assert run(claims=[("A", S1("x")), ("A", S1("x"))])["decision"] == "HUMAN_REVIEW"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:
         fn()
         print("PASS", fn.__name__)
     print(f"{len(fns)}/{len(fns)} decide tests passed")
+

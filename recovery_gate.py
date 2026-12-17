@@ -43,12 +43,43 @@ import math
 # container cannot clear/mutate another channel and mask a conflict.
 # Budgets fail closed (PAUSE malformed), never exhaust: pairwise
 # detectors are quadratic, so channel length is capped.
-_MAX_ENTRIES = 1000  # pairwise detectors quadratic: ~0.5M pairs max
-_MAX_NODES = 50000
+_MAX_ENTRIES = 1000  # soft budget: over it is malformed (PAUSE)
+# Conflict-first scan bound (buddy Muse @50925dc): entries past the
+# soft budget are still scanned for a valid conflict up to this hard
+# bound, so truncation cannot mask a same-channel conflict; if no
+# conflict is found the over-budget channel PAUSEs malformed.
+# Detectors dedupe/group parsed entries, so scan work stays bounded.
+_MAX_SCAN = 5000
+_MAX_NODES = 100000
 _MAX_DEPTH = 32
 _MAX_STR = 65536
 _MAX_BYTES = 65536
 _MAX_INT_BITS = 4096
+
+
+def _plain_key(k, _depth=0):
+    """True iff hashing k invokes no caller code: exact scalar, or
+    exact tuple/frozenset of plain keys, recursively."""
+    if _depth > _MAX_DEPTH:
+        return False
+    t = type(k)
+    if k is None or t in (str, int, float, bool, bytes):
+        return True
+    if t is tuple:
+        return all(_plain_key(x, _depth + 1) for x in tuple.__iter__(k))
+    if t is frozenset:
+        return all(_plain_key(x, _depth + 1)
+                   for x in frozenset.__iter__(k))
+    return False
+
+
+def _type_tag(t):
+    """Unique plain identity for a (sub)class: module + qualname +
+    object id, so two distinct dynamically-created subclasses with
+    the same qualname never sanitize to the same form (buddy Muse
+    @50925dc). Plain str, strict-JSON safe; id is process-local
+    identity only, compared within one decide() call."""
+    return "%s.%s#%x" % (t.__module__, t.__qualname__, id(t))
 
 
 def _snapshot(v, _budget=None, _depth=0):
@@ -82,7 +113,7 @@ def _snapshot(v, _budget=None, _depth=0):
             return [], True
         if len(raw) > _MAX_ENTRIES:
             malformed = True
-            raw = raw[:_MAX_ENTRIES]
+            raw = raw[:_MAX_SCAN]
         out = []
         for entry in raw:
             snap, bad = _snapshot(entry, _budget, _depth + 1)
@@ -97,7 +128,7 @@ def _snapshot(v, _budget=None, _depth=0):
             return {}, True
         if len(raw) > _MAX_ENTRIES:
             malformed = True
-            raw = raw[:_MAX_ENTRIES]
+            raw = raw[:_MAX_SCAN]
         out = {}
         for i, (k, val) in enumerate(raw):
             snap_val, bad = _snapshot(val, _budget, _depth + 1)
@@ -110,7 +141,12 @@ def _snapshot(v, _budget=None, _depth=0):
                 # Exact-key collision after snapshot cannot happen for
                 # exact keys already in a dict (1/True/1.0 already one).
                 out[k] = snap_val
-            elif type(k) in (tuple, frozenset):
+            elif type(k) in (tuple, frozenset) and _plain_key(k):
+                # Exact plain tuple key: hashing it invokes no caller
+                # code. A tuple/frozenset key containing a subclass
+                # element must never be hashed -- caller __hash__
+                # could side-effect another channel (buddy Muse
+                # @50925dc) -- so it falls through to the unique tag.
                 snap_key, bad = _snapshot(k, _budget, _depth + 1)
                 malformed = malformed or bad
                 try:
@@ -133,7 +169,7 @@ def _snapshot(v, _budget=None, _depth=0):
             return {"\x00snapshot_set": []}, True
         if len(raw) > _MAX_ENTRIES:
             malformed = True
-            raw = raw[:_MAX_ENTRIES]
+            raw = raw[:_MAX_SCAN]
         elems = []
         for entry in raw:
             snap, bad = _snapshot(entry, _budget, _depth + 1)
@@ -178,13 +214,13 @@ def _json_plain(v, _depth=0):
     if t in (set, frozenset):
         return [_json_plain(x, _depth + 1) for x in list(v)[:_MAX_ENTRIES]]
     if isinstance(v, type):
-        return {"__type__": v.__qualname__}
+        return {"__type__": _type_tag(v)}
     # Subclass scalar: plain underlying value, tagged by type name.
     try:
         plain = _plain_value(v)
         return _json_plain(plain, _depth + 1)
     except BaseException:
-        return {"__malformed__": type(v).__qualname__}
+        return {"__malformed__": _type_tag(type(v))}
 
 
 def _is_num(v):
@@ -215,7 +251,9 @@ def _seq_entries(v):
     if type(v) in (list, tuple):
         entries = list(v)
         if len(entries) > _MAX_ENTRIES:
-            return entries[:_MAX_ENTRIES], True
+            # Over soft budget: malformed, but scan up to hard bound
+            # so a conflict past the cap is not masked.
+            return entries[:_MAX_SCAN], True
         return entries, False
     if not isinstance(v, (list, tuple)):
         return None, True
@@ -225,7 +263,7 @@ def _seq_entries(v):
     except BaseException:
         return [], True
     if len(entries) > _MAX_ENTRIES:
-        return entries[:_MAX_ENTRIES], True
+        return entries[:_MAX_SCAN], True
     return entries, True
 
 
@@ -278,24 +316,24 @@ def _plain_value(v, _depth=0):
         plain = bytes(v, "utf-8").decode("utf-8")
         if len(plain) > _MAX_STR:
             raise ValueError("str too large")
-        return {"__type__": "subclass:" + t.__qualname__, "value": plain}
+        return {"__type__": "subclass:" + _type_tag(t), "value": plain}
     if issubclass(t, bool):
-        return {"__type__": "subclass:" + t.__qualname__, "value": bool(v)}
+        return {"__type__": "subclass:" + _type_tag(t), "value": bool(v)}
     if issubclass(t, int):
         plain = int.__int__(v)
         if plain.bit_length() > _MAX_INT_BITS:
             raise ValueError("int too large")
-        return {"__type__": "subclass:" + t.__qualname__, "value": plain}
+        return {"__type__": "subclass:" + _type_tag(t), "value": plain}
     if issubclass(t, float):
         f = float.__float__(v)
         if not math.isfinite(f):
             raise ValueError("non-finite")
-        return {"__type__": "subclass:" + t.__qualname__, "value": f + 0.0}
+        return {"__type__": "subclass:" + _type_tag(t), "value": f + 0.0}
     if issubclass(t, bytes):
         plain = bytes(v)
         if len(plain) > _MAX_BYTES:
             raise ValueError("bytes too large")
-        return {"__type__": "subclass:" + t.__qualname__,
+        return {"__type__": "subclass:" + _type_tag(t),
                 "value": {"__bytes_hex__": plain.hex()}}
     if t in (list, tuple):
         if len(v) > _MAX_ENTRIES:
@@ -601,6 +639,7 @@ def _detect_revision_conflict(revisions, kind):
             malformed = True
         else:
             reps.append(rep)
+    reps = list(dict.fromkeys(reps))  # dedupe: scan-budget safe
     for i, a in enumerate(reps):
         for b in reps[i + 1:]:
             try:
@@ -680,6 +719,7 @@ def _detect_structured_conflict(structured_claims):
             malformed = True
         else:
             parsed.append(p)
+    parsed = list(dict.fromkeys(parsed))
     for i, a in enumerate(parsed):
         for b in parsed[i + 1:]:
             try:
@@ -805,26 +845,31 @@ def _detect_evidence_conflict(evidence_items, source_orgs, registry_malformed=Fa
             parsed.append((org_key, claim, entry_key))
         except BaseException:
             malformed = True
-    for i, (org_a, claim_a, entry_a) in enumerate(parsed):
-        for org_b, claim_b, entry_b in parsed[i + 1:]:
-            try:
-                # Union view: a malformed/subclass registry cannot
-                # suppress an entry-org conflict, and recovered
-                # registry mappings cannot be hidden either. Exact
-                # valid registry alone decides (registry wins).
-                registry_view = org_a != org_b
-                entry_view = (entry_a is not None and entry_b is not None
-                              and entry_a != entry_b)
-                hit = (registry_view or (malformed and entry_view)) \
-                    and _claims_contradict_general(claim_a, claim_b)
-            except BaseException:
-                malformed = True
-                continue
-            if hit:
-                return [{"kind": "evidence",
-                         "claims": [claim_a, claim_b]}], malformed
+    parsed = list(dict.fromkeys(parsed))
+    # Linear grouped scan (scan-budget safe): per claim letter, a
+    # true/false pair hits iff orgs differ (registry view) or, when
+    # malformed, declared entry orgs differ (union view).
+    by_letter = {}
+    for org_key, claim, entry_key in parsed:
+        m = _GENERAL_CLAIM.fullmatch(claim)
+        if not m:
+            continue
+        slot = by_letter.setdefault(m.group(1), {"true": [], "false": []})
+        slot[m.group(2)].append((org_key, entry_key, claim))
+    for slot in by_letter.values():
+        trues, falses = slot["true"], slot["false"]
+        if not trues or not falses:
+            continue
+        def _differs(pairs_a, pairs_b, idx):
+            vals_a = {x[idx] for x in pairs_a if x[idx] is not None}
+            vals_b = {x[idx] for x in pairs_b if x[idx] is not None}
+            return bool(vals_a and vals_b
+                        and not (len(vals_a) == 1 and vals_a == vals_b))
+        if _differs(trues, falses, 0) or \
+                (malformed and _differs(trues, falses, 1)):
+            return [{"kind": "evidence",
+                     "claims": [trues[0][2], falses[0][2]]}], malformed
     return [], malformed
-
 
 # Lean SafeguardKind (Attestation namespace, 11 values). Note the
 # Formation namespace variant names IndependentReview instead of
@@ -863,19 +908,25 @@ def _detect_attestation_conflict(attestations):
             parsed.append((kind, _id_key(attestor), claim))
         except BaseException:
             malformed = True
-    for i, (kind_a, att_a, claim_a) in enumerate(parsed):
-        for kind_b, att_b, claim_b in parsed[i + 1:]:
-            try:
-                hit = kind_a == kind_b and att_a != att_b and \
-                    _claims_contradict_general(claim_a, claim_b)
-            except BaseException:
-                malformed = True
-                continue
-            if hit:
-                return [{"kind": "attestation", "attestation_kind": kind_a,
-                         "claims": [claim_a, claim_b]}], malformed
+    parsed = list(dict.fromkeys(parsed))
+    by_key = {}
+    for kind, att, claim in parsed:
+        m = _GENERAL_CLAIM.fullmatch(claim)
+        if not m:
+            continue
+        slot = by_key.setdefault((kind, m.group(1)),
+                                 {"true": [], "false": []})
+        slot[m.group(2)].append((att, claim))
+    for (kind, _letter), slot in by_key.items():
+        trues, falses = slot["true"], slot["false"]
+        if not trues or not falses:
+            continue
+        atts_t = {a for a, _ in trues}
+        atts_f = {a for a, _ in falses}
+        if not (len(atts_t) == 1 and atts_t == atts_f):
+            return [{"kind": "attestation", "attestation_kind": kind,
+                     "claims": [trues[0][1], falses[0][1]]}], malformed
     return [], malformed
-
 
 def _detect_policy_effect_conflict(policy, effect):
     """Lean detectPolicyEffectConflict: not matchesBool3(effect.rep,

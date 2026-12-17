@@ -1332,6 +1332,63 @@ def test_structured_grouping_linear_and_equivalent():
         assert elapsed < 0.5, elapsed
 
 
+def test_set_marker_collision_and_subclass_dict_keys():
+    # Mistral BROKE @692d7ee (1): internal set marker was a plain
+    # dict, forgeable by input data. Exact set vs marker-shaped
+    # dict must CONFLICT, never delegate; controls stay put.
+    marker = {"\x00snapshot_set": [1], "\x00set_type": "set"}
+    assert run(claims=[("A", {1}), ("A", dict(marker))]
+               )["decision"] == "CONFLICT"
+    fmarker = {"\x00snapshot_set": [1], "\x00set_type": "frozenset"}
+    assert run(claims=[("A", frozenset({1})), ("A", dict(fmarker))]
+               )["decision"] == "CONFLICT"
+    assert run(claims=[("A", [{1}]), ("A", [dict(marker)])]
+               )["decision"] == "CONFLICT"  # nested
+    assert run(claims=[("A", {1, 2}),
+                       ("A", {2, 1})])["decision"] == "HUMAN_REVIEW"
+    assert run(claims=[("A", dict(marker)),
+                       ("A", dict(marker))])["decision"] == "HUMAN_REVIEW"
+    assert run(claims=[("A", {1}),
+                       ("A", frozenset({1}))])["decision"] == "CONFLICT"
+    # Mistral BROKE @692d7ee (2): subclassed dict-key content was
+    # discarded by snapshotting (positional tag), masking key
+    # conflicts to PAUSE. Differing keys must CONFLICT, incl.
+    # same-qualname distinct subclasses and tuple/frozenset wraps;
+    # identical subclass keys PAUSE (malformed, no conflict).
+    S = type("S", (str,), {})
+    S1 = type("S", (str,), {})
+    S2 = type("S", (str,), {})
+    assert run(claims=[("A", {S("x"): 1}),
+                       ("A", {S("y"): 1})])["decision"] == "CONFLICT"
+    assert run(claims=[("A", {S1("x"): 1}),
+                       ("A", {S2("x"): 1})])["decision"] == "CONFLICT"
+    assert run(claims=[("A", {(S("x"),): 1}),
+                       ("A", {(S("y"),): 1})])["decision"] == "CONFLICT"
+    assert run(claims=[("A", {(S1("x"),): 1}),
+                       ("A", {(S2("x"),): 1})])["decision"] == "CONFLICT"
+    assert run(claims=[("A", {frozenset({S("x")}): 1}),
+                       ("A", {frozenset({S("y")}): 1})]
+               )["decision"] == "CONFLICT"
+    assert run(claims=[("A", {"k": {S("x"): 1}}),
+                       ("A", {"k": {S("y"): 1}})])["decision"] == "CONFLICT"
+    assert run(claims=[("A", {S("x"): 1}),
+                       ("A", {S("x"): 1})])["decision"] == "PAUSE"
+    # No caller __hash__ during decide() (construction excluded).
+    calls = [0]
+
+    class H(str):
+        def __hash__(self):
+            calls[0] += 1
+            return str.__hash__(self)
+
+    a, b = {H("x"): 1}, {H("y"): 1}
+    calls[0] = 0
+    import json as _json
+    r = run(claims=[("A", a), ("A", b)])
+    assert r["decision"] == "CONFLICT" and calls[0] == 0, (r, calls)
+    _json.dumps(r, allow_nan=False)  # receipts strict JSON
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

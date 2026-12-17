@@ -69,6 +69,44 @@ _MAX_BYTES = 65536
 _MAX_INT_BITS = 4096
 
 
+class _SnapshotSet:
+    """Internal snapshot form of a set/frozenset. A plain dict
+    marker ({"<NUL>snapshot_set": ...}) was forgeable: a user dict
+    shaped like the marker sanitized identically to a real set, so
+    set {1} vs marker dict reached HUMAN_REVIEW instead of
+    CONFLICT (Mistral BROKE @692d7ee). An exact internal type
+    cannot be produced by input data; a forged instance passed in
+    directly is flagged malformed by _snapshot."""
+    __slots__ = ("kind", "elems")
+
+    def __init__(self, kind, elems):
+        self.kind = kind
+        self.elems = elems
+
+
+class _SnapshotKey:
+    """Internal snapshot form of a subclass/hostile dict key:
+    plain digest of underlying content + type identity (incl.
+    object id), so differing keys stay differing and distinct
+    same-qualname subclasses never collapse. The old positional
+    string tag discarded content, masking key conflicts to PAUSE
+    (Mistral BROKE @692d7ee). Hash/eq are ours over plain strings;
+    caller __hash__ is never invoked."""
+    __slots__ = ("digest", "tag")
+
+    def __init__(self, digest, tag):
+        self.digest = digest
+        self.tag = tag
+
+    def __hash__(self):
+        return hash((_SnapshotKey, self.digest, self.tag))
+
+    def __eq__(self, other):
+        return (type(other) is _SnapshotKey
+                and self.digest == other.digest
+                and self.tag == other.tag)
+
+
 def _plain_key(k, _depth=0):
     """True iff hashing k invokes no caller code: exact scalar, or
     exact tuple/frozenset of plain keys, recursively."""
@@ -118,6 +156,8 @@ def _snapshot(v, _budget=None, _depth=0):
     if _depth > _MAX_DEPTH:
         return None, True
     t = type(v)
+    if t in (_SnapshotSet, _SnapshotKey):
+        return v, True  # forged internal form: malformed
     if v is None or t is bool or t is float:
         return v, False
     if t is int:
@@ -179,12 +219,21 @@ def _snapshot(v, _budget=None, _depth=0):
                     out[snap_key] = snap_val
                 except BaseException:
                     malformed = True
-                    out["\x00snapshot-key-%d" % i] = snap_val
+                    out[_SnapshotKey("identity:%x" % id(k),
+                                     _type_tag(type(k)))] = snap_val
             else:
-                # Subclass/hostile key: never hash it. Unique tag
-                # preserves entry count/distinctness (no collapse).
+                # Subclass/hostile key: never hash it. Preserve
+                # underlying content + type identity as a plain
+                # digest (tuple/frozenset-wrapped subclass keys
+                # digest recursively, no caller hash), so differing
+                # keys conflict instead of collapsing to one tag.
                 malformed = True
-                out["\x00snapshot-key-%d-%s" % (i, type(k).__qualname__)] = snap_val
+                try:
+                    kdigest, _kbad, _kht = _plain_digest(k, None,
+                                                         _depth + 1)
+                except BaseException:
+                    kdigest = "identity:%x" % id(k)
+                out[_SnapshotKey(kdigest, _type_tag(type(k)))] = snap_val
         return out, malformed
     if isinstance(v, (set, frozenset)):
         malformed = t not in (set, frozenset)
@@ -193,18 +242,18 @@ def _snapshot(v, _budget=None, _depth=0):
             n = set.__len__(v) if is_set else frozenset.__len__(v)
             raw_iter = set.__iter__(v) if is_set else frozenset.__iter__(v)
         except BaseException:
-            return {"\x00snapshot_set": []}, True
+            return _SnapshotSet("set", []), True
         if n > _MAX_ENTRIES:
             malformed = True
         elems = []
         for entry in raw_iter:
             snap, bad = _snapshot(entry, _budget, _depth + 1)
             if _budget[1]:
-                return {"\x00snapshot_set": []}, True
+                return _SnapshotSet("set", []), True
             elems.append(snap)
             malformed = malformed or bad
-        return {"\x00snapshot_set": elems,
-                "\x00set_type": "set" if is_set else "frozenset"}, malformed
+        return _SnapshotSet("set" if is_set else "frozenset",
+                            elems), malformed
     # Subclass scalar / arbitrary object: retain reference, detectors
     # exact-type-check before use; generic-claim sanitizer tags it.
     return v, False
@@ -224,6 +273,11 @@ def _json_plain(v, _depth=0, _state=None):
     if _depth > _MAX_DEPTH or _state[0] > _MAX_PLAIN_NODES:
         return {"__truncated__": True}
     t = type(v)
+    if t is _SnapshotSet:
+        return [_json_plain(x, _depth + 1, _state)
+                for x in v.elems[:_MAX_ENTRIES]]
+    if t is _SnapshotKey:
+        return {"__snapshot_key__": v.digest, "__key_type__": v.tag}
     if v is None or t is bool:
         return v
     if t is int:
@@ -243,7 +297,12 @@ def _json_plain(v, _depth=0, _state=None):
         for i, (k, val) in enumerate(dict.items(v)):
             if i >= _MAX_ENTRIES:
                 break
-            key = k if type(k) is str else "__key_%d_%s" % (i, type(k).__qualname__)
+            if type(k) is str:
+                key = k
+            elif type(k) is _SnapshotKey:
+                key = "__snapshot_key_%s" % k.digest
+            else:
+                key = "__key_%d_%s" % (i, type(k).__qualname__)
             out[key[:_MAX_STR]] = _json_plain(val, _depth + 1, _state)
         return out
     if t in (set, frozenset):
@@ -367,11 +426,6 @@ def _scalar_plain(v):
     return None
 
 
-def _is_set_marker(v):
-    return type(v) is dict and set(dict.keys(v)) == {
-        "\x00snapshot_set", "\x00set_type"}
-
-
 def _container_kind(v):
     """(kind, length, entry_iterator, malformed) for exact/subclass
     containers and snapshot set markers, else None. Iterators use
@@ -379,17 +433,14 @@ def _container_kind(v):
     yield elements. Caller methods are never invoked and raw keys
     are never hashed."""
     t = type(v)
+    if t is _SnapshotSet:
+        return v.kind, list.__len__(v.elems), list.__iter__(v.elems), False
     if isinstance(v, list):
         return "list", list.__len__(v), list.__iter__(v), t is not list
     if isinstance(v, tuple):
         return "tuple", tuple.__len__(v), tuple.__iter__(v), t is not tuple
     if isinstance(v, dict):
-        if _is_set_marker(v):
-            elems = dict.get(v, "\x00snapshot_set")
-            if type(elems) is not list:
-                raise ValueError("bad set marker")
-            return (dict.get(v, "\x00set_type"), list.__len__(elems),
-                    list.__iter__(elems), False)
+        # A user dict shaped like the old set marker is just a dict.
         return "dict", dict.__len__(v), dict.items(v), t is not dict
     if isinstance(v, (set, frozenset)):
         is_set = isinstance(v, set)
@@ -417,6 +468,11 @@ def _plain_digest(v, _memo=None, _depth=0):
     import hashlib as _hashlib
     if _depth > _MAX_DEPTH:
         raise ValueError("too deep")
+    if type(v) is _SnapshotKey:
+        h = _hashlib.sha256()
+        h.update(b"snapshot-key\x00" + v.tag.encode() + b"\x00"
+                 + v.digest.encode())
+        return h.hexdigest(), True, 0
     scalar = _scalar_plain(v)
     if scalar is not None:
         tag, plain = scalar
@@ -502,6 +558,9 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
     if _state is None:
         _state = [0]
     _state[0] += 1
+    if type(v) is _SnapshotKey:
+        return ({"__type__": "snapshot_key",
+                 "value": [v.tag, v.digest]}, True)
     scalar = _scalar_plain(v)
     if scalar is not None:
         tag, plain = scalar

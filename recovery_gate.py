@@ -113,13 +113,14 @@ def _detect_conflict(claims, conflicts):
 
 import re as _re
 
-_GENERAL_CLAIM = _re.compile(r"^([A-Z]) is (true|false)$")
+_GENERAL_CLAIM = _re.compile(r"([A-Z]) is (true|false)")
 
 
 def _claims_contradict_general(c1, c2):
     """Lean claimsContradictGeneral: '<A-Z> is true' vs '<same> is false',
     exact strings only. Multi-letter / other forms do not contradict."""
-    m1, m2 = _GENERAL_CLAIM.match(c1), _GENERAL_CLAIM.match(c2)
+    # fullmatch: trailing newline is not an exact Lean claim string
+    m1, m2 = _GENERAL_CLAIM.fullmatch(c1), _GENERAL_CLAIM.fullmatch(c2)
     return bool(m1 and m2 and m1.group(1) == m2.group(1)
                 and m1.group(2) != m2.group(2))
 
@@ -135,11 +136,19 @@ def _valid_id(v):
 
 
 def _id_key(v):
-    return ("int", v) if isinstance(v, int) else ("str", v.strip())
+    """Canonical declared identity: 1, "1" and " 1 " are the same id;
+    "OrgA"/"orga"/" Bob " canonicalize strip+casefold, matching
+    registry/provenance/bound string handling elsewhere."""
+    if isinstance(v, int):
+        return ("id", str(v))
+    s = v.strip().casefold()
+    return ("id", str(int(s))) if s.isdigit() else ("id", s)
 
 
 def _valid_nat(v):
-    return _is_num(v) and v >= 0
+    """Lean Nat field: int only (bool excluded, float rejected even
+    when integral, e.g. 2.5/2.0 are malformed, not Nat values)."""
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def _parse_rep(v):
@@ -152,8 +161,8 @@ def _parse_rep(v):
         value = v.get("value", v.get("claimedValue"))
     else:
         return None
-    if not isinstance(constraint, str) or not constraint.strip():
-        return None
+    if not isinstance(constraint, str):
+        return None  # empty constraint is a valid Lean string
     if not _valid_nat(value):
         return None
     return (constraint, value)
@@ -193,7 +202,7 @@ def _parse_structured_claim(c):
         return None
     if not isinstance(scope, str) or not scope.strip():
         return None
-    if not _valid_nat(start) or not _valid_nat(fin) or fin < start:
+    if not _valid_nat(start) or not _valid_nat(fin):  # inverted interval allowed: Lean overlap a.start<=b.fin && b.start<=a.fin decides
         return None
     if not isinstance(kind, dict):
         return None
@@ -290,8 +299,11 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
         if org is not None and not _valid_id(org):
             malformed = True
             continue
-        org_key = _id_key(org) if org is not None else \
-            org_map.get(_id_key(source), _id_key(source))
+        # Registry mapping wins; per-entry org is fallback only when
+        # source_orgs has no mapping for this source (Lean orgOf).
+        org_key = org_map.get(_id_key(source),
+                              _id_key(org) if org is not None
+                              else _id_key(source))
         parsed.append((org_key, claim))
     for i, (org_a, claim_a) in enumerate(parsed):
         for org_b, claim_b in parsed[i + 1:]:
@@ -299,6 +311,15 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
                 return [{"kind": "evidence",
                          "claims": [claim_a, claim_b]}], malformed
     return [], malformed
+
+
+# Lean SafeguardKind (Attestation namespace, 11 values). Note the
+# Formation namespace variant names IndependentReview instead of
+# Review; attestation detector uses this enum, junk kinds malformed.
+_SAFEGUARD_KINDS = frozenset({
+    "Transparency", "Reversibility", "Consent", "Humility", "Review",
+    "StimulusLimit", "MemoryProvenance", "RewardCheck", "Limitation",
+    "ToolLimit", "InstitutionalLimit"})
 
 
 def _detect_attestation_conflict(attestations):
@@ -318,7 +339,7 @@ def _detect_attestation_conflict(attestations):
         claim = a.get("claim", a.get("evidence_claim"))
         if claim is None and isinstance(a.get("evidence"), dict):
             claim = a["evidence"].get("claim")
-        if not isinstance(kind, str) or not kind.strip() \
+        if kind not in _SAFEGUARD_KINDS \
                 or not _valid_id(attestor) \
                 or not isinstance(claim, str) or not claim.strip():
             malformed = True
@@ -373,14 +394,16 @@ def _detect_all_conflicts_a61(evidence_items, structured_claims,
 
 
 def _is_provenance_graph(v):
-    """True only for a real provenance.Provenance instance. Lazy
+    """True only for exactly provenance.Provenance (no subclasses). Lazy
     import: provenance imports nothing, so no cycle; if the module
     is unavailable, graph objects fail closed."""
     try:
         from provenance import Provenance
     except Exception:
         return False
-    return isinstance(v, Provenance)
+    # Strict type, not isinstance: a Provenance subclass overriding
+    # status()/nodes must not spoof the seam (trust-boundary fix).
+    return type(v) is Provenance
 
 
 def _provenance_full_ok(provenance, now):

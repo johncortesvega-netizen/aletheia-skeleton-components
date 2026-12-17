@@ -355,12 +355,110 @@ def test_detector_malformed_never_false_conflict():
         dict(structured_claims=[SC("P", BOOL("x", True), start=float("nan"))]),
         dict(attestations=[{"kind": "T", "attestor": True, "claim": "A is true"},
                            {"kind": "T", "attestor": "b", "claim": "A is false"}]),
-        dict(revisions=[REV(2), {"new_rep": {"constraint": "", "value": 3}}]),
+        dict(revisions=[REV(2), {"new_rep": {"constraint": "Physical", "value": 2.5}}]),  # float Nat
         dict(source_orgs="junk"),
     ]
     for kw in cases:
         r = run(**kw)
         assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (kw, r)
+
+
+# --- Exactness regressions: friend's Muse FINDINGs @4fc4226 ---
+
+def test_exactness_trailing_newline_no_false_conflict():
+    # Lean exact strings: "A is true\n" does not contradict "A is false".
+    r = run(evidence_items=[EV(1, "A is true\n"), EV(2, "A is false")])
+    assert r["decision"] == "HUMAN_REVIEW", r
+    r = run(attestations=[
+        {"kind": "Transparency", "attestor": "bob", "claim": "A is true\n"},
+        {"kind": "Transparency", "attestor": "carol", "claim": "A is false"}])
+    assert r["decision"] == "HUMAN_REVIEW", r
+    # Exact forms still conflict.
+    assert run(evidence_items=[EV(1, "A is true"), EV(2, "A is false")])["decision"] == "CONFLICT"
+
+
+def test_exactness_identity_canonicalization():
+    # Same org via case variants / int-vs-str ids: no conflict.
+    pos = [EV(1, "B is true"), EV(2, "B is false")]
+    assert run(evidence_items=pos, source_orgs={1: "OrgA", 2: "orga"})["decision"] == "HUMAN_REVIEW"
+    assert run(evidence_items=[EV(1, "B is true"), EV("1", "B is false")])["decision"] == "HUMAN_REVIEW"
+    assert run(evidence_items=pos, source_orgs={"1": 99, "2": 99})["decision"] == "HUMAN_REVIEW"
+    # Attestor Bob/bob and 20/"20" are the same attestor: no conflict.
+    for a, b in (("Bob", "bob"), (20, "20"), (" bob ", "BOB")):
+        r = run(attestations=[
+            {"kind": "Consent", "attestor": a, "claim": "A is true"},
+            {"kind": "Consent", "attestor": b, "claim": "A is false"}])
+        assert r["decision"] == "HUMAN_REVIEW", (a, b, r)
+
+
+def test_exactness_registry_org_wins_over_entry_org():
+    # Entry org cannot suppress a registry-mapped diff-org conflict...
+    items = [EV(1, "B is true", org=99), EV(2, "B is false", org=99)]
+    assert run(evidence_items=items, source_orgs={1: 10, 2: 20})["decision"] == "CONFLICT"
+    # ...nor create one when registry maps both to same org.
+    items2 = [EV(1, "B is true", org=10), EV(2, "B is false", org=20)]
+    assert run(evidence_items=items2, source_orgs={1: 99, 2: 99})["decision"] == "HUMAN_REVIEW"
+    # Entry org still works as fallback with no mapping.
+    assert run(evidence_items=items)["decision"] == "HUMAN_REVIEW"
+
+
+def test_exactness_attestation_kind_enum():
+    for junk in ("Banana", "T", "transparency", "", None, 1):
+        r = run(attestations=[
+            {"kind": junk, "attestor": "bob", "claim": "A is true"},
+            {"kind": junk, "attestor": "carol", "claim": "A is false"}])
+        assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (junk, r)
+    for kind in ("Transparency", "Review", "InstitutionalLimit"):
+        r = run(attestations=[
+            {"kind": kind, "attestor": "bob", "claim": "A is true"},
+            {"kind": kind, "attestor": "carol", "claim": "A is false"}])
+        assert r["decision"] == "CONFLICT", (kind, r)
+
+
+def test_exactness_nat_fields_int_only():
+    # Fractional/integral floats and bools are malformed Nat fields.
+    for kw in (dict(revisions=[REV(2), REV(2.5)]),
+               dict(revisions_v2=[REV(2.0), REV(3)]),
+               dict(structured_claims=[SC("P", BOOL("x", True), start=0.5)]),
+               dict(structured_claims=[SC("P", {"type": "gt", "value": 2.5}),
+                                       SC("P", {"type": "lt", "value": 1})]),
+               dict(structured_claims=[SC("P", BOOL("x", True), start=True)]),
+               dict(policy={"claimed": {"constraint": "Physical", "value": 2.5}},
+                    effect={"rep": {"constraint": "Physical", "value": 2}})):
+        r = run(**kw)
+        assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (kw, r)
+
+
+def test_exactness_empty_constraint_and_inverted_interval():
+    # Empty constraint is a Lean string: differing constraint conflicts.
+    assert run(revisions=[REV(2), {"new_rep": {"constraint": "", "value": 2}}])["decision"] == "CONFLICT"
+    assert run(policy={"claimed": {"constraint": "", "value": 2}},
+               effect={"rep": {"constraint": "Physical", "value": 2}})["decision"] == "CONFLICT"
+    assert run(policy={"claimed": {"constraint": "", "value": 2}},
+               effect={"rep": {"constraint": "", "value": 2}})["decision"] == "HUMAN_REVIEW"
+    # Inverted interval: Lean overlap a.start<=b.fin && b.start<=a.fin.
+    inv = [SC("Policy", BOOL("effective", True), start=10, fin=0),
+           SC("Policy", BOOL("effective", False), start=0, fin=10)]
+    # 10<=10 and 0<=0 -> overlap -> conflict (friend's Muse case).
+    assert run(structured_claims=inv)["decision"] == "CONFLICT"
+    # Inverted with no overlap under the formula: no conflict, no pause.
+    inv2 = [SC("Policy", BOOL("effective", True), start=10, fin=0),
+            SC("Policy", BOOL("effective", False), start=20, fin=30)]
+    assert run(structured_claims=inv2)["decision"] == "HUMAN_REVIEW"
+
+
+def test_exactness_provenance_subclass_spoof_rejected():
+    class Spoof(Provenance):
+        def __init__(self):
+            self.nodes = {"x": {}}
+        def status(self):
+            return "OK"
+    r = run(provenance=Spoof())
+    assert r["decision"] == "PAUSE", r
+    # Exact type still passes.
+    g = Provenance(); g.add("c1", "alice", "bob")
+    assert run(provenance=g)["decision"] == "HUMAN_REVIEW"
+
 
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

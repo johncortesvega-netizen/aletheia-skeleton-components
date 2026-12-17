@@ -1433,15 +1433,75 @@ def test_forged_internal_forms_and_key_dag():
                )["decision"] == "CONFLICT"
     # Subclassed key DAG: digest memoized by identity, linear not
     # 3*2**depth (depth 22 timed out at 5s before the fix).
+    # Claims preconstructed before timing: caller-side dict
+    # construction hashes the shared tuple DAG outside decide()'s
+    # trust boundary (Mistral/buddy Muse @3e42389); the gate is
+    # the deterministic digest call count, wall time diagnostic.
     class T(tuple):
         pass
     x = T((1, 2))
     for _ in range(22):
         x = T((x, x))
-    t0 = _time.time()
-    r = run(claims=[("A", {x: 1}), ("A", {x: 2})])
+    dag_claims = [("A", {x: 1}), ("A", {x: 2})]
+    calls = [0]
+    orig_digest = g._plain_digest
+
+    def counting_digest(v, _memo=None, _depth=0):
+        calls[0] += 1
+        return orig_digest(v, _memo, _depth)
+
+    g._plain_digest = counting_digest
+    try:
+        t0 = _time.time()
+        r = run(claims=dag_claims)
+        elapsed = _time.time() - t0
+    finally:
+        g._plain_digest = orig_digest
     assert r["decision"] == "CONFLICT", r
-    assert _time.time() - t0 < 2.0, _time.time() - t0
+    assert calls[0] < 10 * 22 + 100, calls  # linear, not 3*2**22
+    assert elapsed < 2.0, elapsed
+
+
+def test_digest_memo_pressure_and_identity_digest():
+    import recovery_gate as g
+    # Memo cap must not mask a conflict (buddy Muse @3e42389:
+    # 260k distinct sublists differing at the end PAUSEd on the
+    # 250k memo budget). Cap shrunk for a fast deterministic
+    # equivalent; eviction keeps comparison conflict-first.
+    orig_cap = g._MAX_DIGEST_MEMO
+    g._MAX_DIGEST_MEMO = 1000
+    try:
+        a = [[i] for i in range(5000)]
+        b = [[i] for i in range(5000)]
+        b[-1] = [-1]
+        assert run(claims=[("A", a), ("A", b)])["decision"] == "CONFLICT"
+        b[-1] = [4999]
+        assert run(claims=[("A", a), ("A", b)])["decision"] == "PAUSE"
+    finally:
+        g._MAX_DIGEST_MEMO = orig_cap
+    # Identity-digest disposition: identical non-digestible /
+    # oversized keys PAUSE malformed, never false-CONFLICT;
+    # differing content still conflicts.
+    class S(str):
+        pass
+    assert run(claims=[("A", {S("x" * 70000): 1}),
+                       ("A", {S("x" * 70000): 1})]
+               )["decision"] == "PAUSE"
+    assert run(claims=[("A", {S("x" * 70000): 1}),
+                       ("A", {S("y" * 70000): 1})]
+               )["decision"] == "CONFLICT"
+    obj = object()
+    assert run(claims=[("A", {(obj,): 1}),
+                       ("A", {(obj,): 1})])["decision"] == "PAUSE"
+    assert run(claims=[("A", {(object(),): 1}),
+                       ("A", {(object(),): 1})]
+               )["decision"] == "CONFLICT"
+    # Oversized exact scalar values: identical PAUSE, differing
+    # CONFLICT (full-content digest, malformed flagged).
+    assert run(claims=[("A", "x" * 70000),
+                       ("A", "x" * 70000)])["decision"] == "PAUSE"
+    assert run(claims=[("A", "x" * 70000),
+                       ("A", "y" * 70000)])["decision"] == "CONFLICT"
 
 
 if __name__ == "__main__":

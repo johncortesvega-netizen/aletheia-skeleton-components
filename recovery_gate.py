@@ -57,10 +57,13 @@ import math
 #   on the raw input (underlying storage only, digest hashing for
 #   generic values, grouping for detectors), so the copy budget
 #   cannot mask a conflict either.
-# - Absolute limits (documented, PAUSE malformed): nesting depth
-#   _MAX_DEPTH and scalar sizes (str/bytes/int bits) below. A
-#   conflict hidden only inside a value beyond those limits is
-#   not detected; everything else in the channel still is.
+# - Absolute limit (documented, PAUSE malformed): nesting depth
+#   _MAX_DEPTH. Scalar sizes (str/bytes/int bits) flag malformed
+#   but digest by full content, so oversized values still compare
+#   conflict-first; a conflict hidden only beyond the depth
+#   limit is not detected, everything else in the channel is.
+# - Digest memo (_MAX_DIGEST_MEMO) evicts FIFO under pressure
+#   instead of raising, so memo size cannot mask a conflict.
 _MAX_ENTRIES = 1000  # soft budget: over it is malformed (PAUSE)
 _MAX_NODES = 100000  # snapshot copy budget per channel
 _MAX_DEPTH = 32
@@ -196,7 +199,7 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
         # is ever invoked on them.
         if _valid_snapshot_key(v):
             return _SnapshotKey(v.digest, v.tag, _INTERNAL), True
-        return _SnapshotKey("forged-key:%x" % id(v),
+        return _SnapshotKey("forged-key",
                             _type_tag(t), _INTERNAL), True
     if t is _SnapshotSet:
         if _valid_snapshot_set(v):
@@ -209,7 +212,7 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                 elems.append(snap)
                 bad = bad or ebad
             return _SnapshotSet(v.kind, elems, _INTERNAL), True
-        return _SnapshotKey("forged-set:%x" % id(v),
+        return _SnapshotKey("forged-set",
                             _type_tag(t), _INTERNAL), True
     if v is None or t is bool or t is float:
         return v, False
@@ -272,7 +275,7 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                     out[snap_key] = snap_val
                 except BaseException:
                     malformed = True
-                    out[_SnapshotKey("identity:%x" % id(k),
+                    out[_SnapshotKey("undigestible",
                                      _type_tag(type(k)), _INTERNAL)] = snap_val
             else:
                 # Subclass/hostile key: never hash it. Preserve
@@ -288,7 +291,13 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                     kdigest, _kbad, _kht = _plain_digest(k, _memo,
                                                          _depth + 1)
                 except BaseException:
-                    kdigest = "identity:%x" % id(k)
+                    # Non-digestible key (depth/non-finite/collision):
+                    # constant tag, so identical such keys PAUSE
+                    # malformed instead of false-conflicting on
+                    # object identity (buddy Muse @00be338 finding).
+                    # Differing unreadable keys collapse to PAUSE --
+                    # fail closed, never delegate.
+                    kdigest = "undigestible"
                 out[_SnapshotKey(kdigest, _type_tag(type(k)), _INTERNAL)] = snap_val
         return out, malformed
     if isinstance(v, (set, frozenset)):
@@ -331,13 +340,13 @@ def _json_plain(v, _depth=0, _state=None):
     t = type(v)
     if t is _SnapshotSet:
         if not _valid_snapshot_set(v):
-            return {"__forged_snapshot_set__": "%x" % id(v)}
+            return {"__forged_snapshot_set__": True}
         return [_json_plain(x, _depth + 1, _state)
                 for x in list.__getitem__(v.elems,
                                           slice(_MAX_ENTRIES))]
     if t is _SnapshotKey:
         if not _valid_snapshot_key(v):
-            return {"__forged_snapshot_key__": "%x" % id(v)}
+            return {"__forged_snapshot_key__": True}
         return {"__snapshot_key__": v.digest, "__key_type__": v.tag}
     if v is None or t is bool:
         return v
@@ -526,9 +535,10 @@ def _plain_digest(v, _memo=None, _depth=0):
     is exact (subclass tag incl. object id: distinct same-qualname
     subclasses never collapse, buddy Muse @50925dc); subclass
     containers hash by underlying content and flag malformed.
-    Raises ValueError for non-plain values, sanitization
-    collisions (duplicate plain key/element digest in a dict/set),
-    depth/scalar absolute limits."""
+    Raises ValueError for sanitization collisions (duplicate plain
+    key/element digest in a dict/set), depth limit, non-finite
+    floats, forged snapshot keys. Oversized scalars and arbitrary
+    object leaves digest by content/identity, flagged malformed."""
     import hashlib as _hashlib
     if _depth > _MAX_DEPTH:
         raise ValueError("too deep")
@@ -541,9 +551,38 @@ def _plain_digest(v, _memo=None, _depth=0):
         h.update(b"snapshot-key\x00" + v.tag.encode() + b"\x00"
                  + v.digest.encode())
         return h.hexdigest(), True, 0
-    scalar = _scalar_plain(v)
-    if scalar is not None:
-        tag, plain = scalar
+    # Scalars digest by full underlying content, streaming, even
+    # past the scalar size limits (flagged malformed): the caller
+    # already materialized the value, hashing it is linear, and
+    # identical oversized subclass keys must PAUSE, not
+    # false-conflict on an identity fallback, while differing
+    # oversized keys still conflict (buddy Muse @00be338).
+    t = type(v)
+    if v is None or t is bool or t in (int, float, str, bytes) \
+            or issubclass(t, (int, float, str, bytes)):
+        if v is None or t is bool:
+            tag, plain, bad = t.__qualname__, v, False
+        elif issubclass(t, bool):  # unreachable; bool unsubclassable
+            tag, plain, bad = "bool", v, False
+        elif issubclass(t, int):
+            plain = int.__int__(v)
+            tag = "int" if t is int else "subclass:" + _type_tag(t)
+            bad = plain.bit_length() > _MAX_INT_BITS
+        elif issubclass(t, float):
+            plain = float.__float__(v)
+            if not math.isfinite(plain):
+                raise ValueError("non-finite")
+            plain = plain + 0.0
+            tag = "float" if t is float else "subclass:" + _type_tag(t)
+            bad = False
+        elif issubclass(t, str):
+            plain = str.__str__(v)
+            tag = "str" if t is str else "subclass:" + _type_tag(t)
+            bad = len(plain) > _MAX_STR
+        else:  # bytes subclass / exact
+            plain = bytes.__bytes__(v)
+            tag = "bytes" if t is bytes else "subclass:" + _type_tag(t)
+            bad = len(plain) > _MAX_BYTES
         h = _hashlib.sha256()
         h.update(b"scalar\x00" + tag.encode() + b"\x00")
         if plain is None or type(plain) is bool:
@@ -554,13 +593,23 @@ def _plain_digest(v, _memo=None, _depth=0):
         elif type(plain) is float:
             h.update(repr(plain).encode())
         elif type(plain) is str:
-            h.update(plain.encode("utf-8", "surrogatepass"))
-        else:  # bytes hex dict
-            h.update(bytes.fromhex(plain["__bytes_hex__"]))
-        return h.hexdigest(), False, 0
+            for i in range(0, len(plain), 16384):
+                h.update(plain[i:i + 16384].encode(
+                    "utf-8", "surrogatepass"))
+        else:
+            h.update(plain)
+        return h.hexdigest(), bad, 0
     cont = _container_kind(v)
     if cont is None:
-        raise ValueError("non-plain claim value")
+        # Arbitrary object leaf (e.g. inside a tuple dict key):
+        # identity is its only content. Same object digests equal
+        # (PAUSE malformed), distinct objects differ (CONFLICT);
+        # no caller method is invoked. Flagged malformed, so it
+        # can never delegate as a plain value.
+        h = _hashlib.sha256()
+        h.update(b"object\x00" + _type_tag(t).encode() + b"\x00"
+                 + ("%x" % id(v)).encode())
+        return h.hexdigest(), True, 0
     kind, n, entries, malformed = cont
     if id(v) in _memo:
         digest, bad, height = _memo[id(v)]
@@ -605,7 +654,14 @@ def _plain_digest(v, _memo=None, _depth=0):
             h.update(d)
     digest = h.hexdigest()
     if len(_memo) >= _MAX_DIGEST_MEMO:
-        raise ValueError("digest memo budget")
+        # Memo pressure must never mask a conflict (buddy Muse
+        # @3e42389: 260k distinct sublists differing at the end
+        # PAUSEd on the 250k memo cap). Evict the oldest eighth
+        # (FIFO) and keep comparing conflict-first; evicted shared
+        # substructure simply recomputes, and recent DAG nodes --
+        # the ones preventing exponential re-expansion -- stay.
+        for _old in list(_memo)[:_MAX_DIGEST_MEMO // 8]:
+            del _memo[_old]
     _memo[id(v)] = (digest, malformed, height)
     return digest, malformed, height
 
@@ -634,7 +690,15 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
             raise ValueError("forged snapshot key")
         return ({"__type__": "snapshot_key",
                  "value": [v.tag, v.digest]}, True)
-    scalar = _scalar_plain(v)
+    try:
+        scalar = _scalar_plain(v)
+    except ValueError:
+        # Oversized str/bytes/int: compare by full-content digest
+        # (malformed) instead of dropping the entry, so differing
+        # oversized values conflict and identical ones PAUSE.
+        # Non-finite floats re-raise inside _plain_digest.
+        digest, _bad, _ht = _plain_digest(v, _memo, _depth)
+        return {"__type__": "scalar", "__digest__": digest}, True
     if scalar is not None:
         tag, plain = scalar
         return {"__type__": tag, "value": plain}, False

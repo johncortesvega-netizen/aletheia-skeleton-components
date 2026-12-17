@@ -157,6 +157,100 @@ def test_gate_unchanged():
     assert gate("yes", "OK", True, True)["decision"] == "PAUSE"
 
 
+def test_junk_truthy_revoked_fails_closed():
+    # Kimi C1 @624fd28: revoked="yes"/1 must PAUSE, not pass as not-revoked.
+    for junk in ("yes", 1, "true", [], {}):
+        b = dict(GOOD_B[0]); b["revoked"] = junk
+        r = run(bounds=[b])
+        assert r["decision"] == "PAUSE" and r["stage"] == "bound", (junk, r)
+
+
+# --- Hardening regressions: Kimi C1 + friend's Muse BROKE/FINDINGs @624fd28 ---
+
+def test_junk_items_fail_closed():
+    for items in ([object()], [None, ""], [123, True], [""], ["  "],
+                  ["ok", None], [[]], [{}]):
+        r = run(items=items)
+        assert r["decision"] == "PAUSE" and r["stage"] == "mandatory", (items, r)
+
+
+def test_bound_missing_fields_fail_closed():
+    for field in ("kind", "safeguard", "claim", "bound_claim",
+                  "attestor", "claimant", "revoked", "time", "expiry"):
+        b = dict(GOOD_B[0]); del b[field]
+        r = run(bounds=[b])
+        assert r["decision"] == "PAUSE" and r["stage"] == "bound", (field, r)
+    # Junk safeguard/bound_claim types also fail.
+    for v in (dict(safeguard=1), dict(bound_claim=None), dict(safeguard="")):
+        r = run(bounds=[dict(GOOD_B[0], **v)])
+        assert r["decision"] == "PAUSE" and r["stage"] == "bound", (v, r)
+
+
+def test_nonfinite_times_fail_closed():
+    nan, inf = float("nan"), float("inf")
+    cases = [
+        dict(now=nan), dict(now=inf), dict(now=-inf),
+        dict(provenance=[{"hash": "h", "method": "m", "time": nan}]),
+        dict(provenance=[{"hash": "h", "method": "m", "time": -inf}]),
+        dict(provenance=[{"hash": "h", "method": "m", "time": 0,
+                          "auth": {"hash": "h", "method": "m", "time": nan}}]),
+        dict(bounds=[dict(GOOD_B[0], time=nan)]),
+        dict(bounds=[dict(GOOD_B[0], time=-inf)]),
+        dict(bounds=[dict(GOOD_B[0], expiry=inf)]),
+        dict(bounds=[dict(GOOD_B[0], expiry=nan)]),
+    ]
+    for kw in cases:
+        r = run(**kw)
+        assert r["decision"] == "PAUSE", (kw, r)
+
+
+def test_fake_provenance_object_rejected():
+    class Fake:
+        nodes = {"x": {}}
+        def status(self):
+            return "OK"
+    r = run(provenance=Fake())
+    assert r["decision"] == "PAUSE" and r["stage"] == "provenance", r
+    # Real graph still passes; empty real graph is mandatory stage.
+    g = Provenance(); g.add("c1", "alice", "bob")
+    assert run(provenance=g)["decision"] == "HUMAN_REVIEW"
+    r2 = run(provenance=Provenance())
+    assert r2["decision"] == "PAUSE" and r2["stage"] == "mandatory", r2
+
+
+def test_malformed_claims_do_not_mask_conflict():
+    # Valid explicit conflict + malformed claims -> CONFLICT.
+    r = run(conflicts=[{"kind": "policy"}], claims=[123])
+    assert r["decision"] == "CONFLICT", r
+    # Contradiction among valid claims + later malformed -> CONFLICT.
+    r = run(claims=[("A", True), ("A", False), 123])
+    assert r["decision"] == "CONFLICT", r
+    # Contradiction + junk conflicts container -> CONFLICT.
+    r = run(claims=[("A", True), ("A", False)], conflicts="junk")
+    assert r["decision"] == "CONFLICT", r
+    # Malformed alone still PAUSEs.
+    r = run(claims=[123])
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+
+
+def test_junk_explicit_conflicts_not_conflict():
+    for junk in ([None], [False], [0], [""], [[]], [{}], [object()]):
+        r = run(conflicts=junk)
+        assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (junk, r)
+    # Valid entries: non-empty dict or non-empty string.
+    assert run(conflicts=["policy clash"])["decision"] == "CONFLICT"
+    assert run(conflicts=[{"kind": "policy"}])["decision"] == "CONFLICT"
+    # Junk entry does not mask a valid one.
+    assert run(conflicts=[None, {"kind": "policy"}])["decision"] == "CONFLICT"
+
+
+def test_claim_missing_value_malformed():
+    r = run(claims=[{"subject": "A"}])
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    # Explicit value=None is present, not missing: no conflict alone.
+    assert run(claims=[{"subject": "A", "value": None}])["decision"] == "HUMAN_REVIEW"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

@@ -30,8 +30,15 @@ def gate(registry_receipt_ok, provenance_status, anchor_verified, custody_manife
 # - Fail closed: malformed input returns PAUSE, never raises.
 # ---------------------------------------------------------------------------
 
+import math
+
+
 def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    """Finite number only: bool, NaN and +/-inf are malformed.
+    Lean times are finite naturals; NaN comparisons are all False,
+    so without this check NaN/inf times would fail open."""
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v))
 
 
 def _seq(v):
@@ -41,46 +48,83 @@ def _seq(v):
     return None
 
 
+def _valid_conflict_entry(c):
+    """Explicit conflict entries must carry content: a non-empty dict
+    or a non-empty string. Junk ([None], [False], [0], [""], [[]],
+    [{}], [object()]) is malformed, never a conflict."""
+    if isinstance(c, dict):
+        return bool(c)
+    return isinstance(c, str) and bool(c.strip())
+
+
 def _detect_conflict(claims, conflicts):
-    """Return conflict evidence list, or None. Raises ValueError on
-    malformed claim entries so the caller can fail closed to PAUSE."""
-    found = []
+    """Return (found, malformed). Conflict detection runs on valid
+    entries only: malformed claims/conflicts never mask a valid
+    explicit conflict or a contradiction among valid claims, and
+    junk entries never create a conflict. Caller reports malformed
+    only when no conflict was found."""
+    found, malformed = [], False
     if conflicts is not None:
         cl = _seq(conflicts)
         if cl is None:
-            raise ValueError("conflicts must be a list")
-        found.extend(cl)
+            malformed = True
+        else:
+            for c in cl:
+                if _valid_conflict_entry(c):
+                    found.append(c)
+                else:
+                    malformed = True
     if claims is not None:
         cl = _seq(claims)
         if cl is None:
-            raise ValueError("claims must be a list")
-        seen = {}
-        for c in cl:
-            if isinstance(c, dict):
-                subject, value = c.get("subject"), c.get("value")
-            elif isinstance(c, (list, tuple)) and len(c) == 2:
-                subject, value = c
-            else:
-                raise ValueError("malformed claim entry")
-            if not isinstance(subject, str) or not subject.strip():
-                raise ValueError("malformed claim subject")
-            key = subject.strip().casefold()
-            if key in seen and seen[key] != value:
-                found.append({"subject": subject,
-                              "values": [seen[key], value]})
-            else:
-                seen[key] = value
-    return found or None
+            malformed = True
+        else:
+            seen = {}
+            for c in cl:
+                if isinstance(c, dict):
+                    if "value" not in c:
+                        malformed = True
+                        continue
+                    subject, value = c.get("subject"), c.get("value")
+                elif isinstance(c, (list, tuple)) and len(c) == 2:
+                    subject, value = c
+                else:
+                    malformed = True
+                    continue
+                if not isinstance(subject, str) or not subject.strip():
+                    malformed = True
+                    continue
+                key = subject.strip().casefold()
+                if key in seen and seen[key] != value:
+                    found.append({"subject": subject,
+                                  "values": [seen[key], value]})
+                else:
+                    seen[key] = value
+    return (found or None), malformed
+
+
+def _is_provenance_graph(v):
+    """True only for a real provenance.Provenance instance. Lazy
+    import: provenance imports nothing, so no cycle; if the module
+    is unavailable, graph objects fail closed."""
+    try:
+        from provenance import Provenance
+    except Exception:
+        return False
+    return isinstance(v, Provenance)
 
 
 def _provenance_full_ok(provenance, now):
     """Mirror Lean provenanceV2IsValidFull for every entry: auth present
     with non-empty hash and method, entry time and auth time <= now.
-    A Provenance graph object is accepted via its status() seam (partial:
-    approver strings only, no hash/method)."""
-    # Provenance graph object (duck-typed to avoid import cycle risk).
-    if hasattr(provenance, "status") and hasattr(provenance, "nodes"):
-        return provenance.status() == "OK" and bool(provenance.nodes)
+    A real Provenance graph instance is accepted via its status()
+    seam (partial: approver strings only, no hash/method/time).
+    Duck-typed fakes with status()/nodes are rejected."""
+    if _is_provenance_graph(provenance):
+        try:
+            return provenance.status() == "OK" and bool(provenance.nodes)
+        except Exception:
+            return False
     entries = _seq(provenance)
     if not entries:
         return False
@@ -95,7 +139,8 @@ def _provenance_full_ok(provenance, now):
             return False
         if not isinstance(m, str) or not m.strip():
             return False
-        t, at = p.get("time"), auth.get("time", p.get("time"))
+        t = p.get("time")
+        at = auth.get("time") if auth is not p else t
         if not _is_num(t) or not _is_num(at):
             return False
         if t > now or at > now:
@@ -122,10 +167,18 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
     for b in entries:
         if not isinstance(b, dict):
             return False
-        kind = b.get("kind")
-        safeguard = b.get("safeguard", kind)
-        claim = b.get("claim")
-        bound_claim = b.get("bound_claim", claim)
+        # All fields required: no tautological defaults. Deleting
+        # safeguard/bound_claim/revoked must fail, not self-match.
+        required = ("kind", "safeguard", "claim", "bound_claim",
+                    "attestor", "claimant", "revoked", "time", "expiry")
+        if any(k not in b for k in required):
+            return False
+        kind, safeguard = b.get("kind"), b.get("safeguard")
+        claim, bound_claim = b.get("claim"), b.get("bound_claim")
+        if not isinstance(safeguard, str) or not safeguard.strip():
+            return False
+        if not isinstance(bound_claim, str) or not bound_claim.strip():
+            return False
         if not isinstance(kind, str) or not kind.strip():
             return False
         if kind != safeguard:
@@ -134,8 +187,8 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
             return False
         if claim != bound_claim:
             return False
-        if b.get("revoked") is True:
-            return False
+        if b.get("revoked") is not False:
+            return False  # True or junk-truthy ("yes", 1) fails closed (Kimi C1)
         t, exp = b.get("time"), b.get("expiry")
         if not _is_num(t) or not _is_num(exp):
             return False
@@ -180,27 +233,39 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
     5. Delegate: HUMAN_REVIEW (Lean: Neutral; divergence by design).
     """
     try:
-        # 1. Conflict first, before any Pause (A6.1).
-        try:
-            found = _detect_conflict(claims, conflicts)
-        except Exception:
-            return {"decision": "PAUSE", "stage": "malformed",
-                    "reason": "malformed claims/conflicts",
-                    "evidence": None}
+        # 1. Conflict first, before any Pause (A6.1). Malformed
+        # entries never mask a valid conflict; they are reported
+        # only when no conflict was found.
+        found, malformed = _detect_conflict(claims, conflicts)
         if found:
             return {"decision": "CONFLICT", "stage": "conflict",
                     "reason": "contradictory claims / explicit conflict",
                     "evidence": found}
+        if malformed:
+            return {"decision": "PAUSE", "stage": "malformed",
+                    "reason": "malformed claims/conflicts",
+                    "evidence": None}
         if not _is_num(now):
             return {"decision": "PAUSE", "stage": "malformed",
-                    "reason": "now must be a number", "evidence": None}
-        # 2. Mandatory non-empty (A6.2).
+                    "reason": "now must be a finite number",
+                    "evidence": None}
+        # 2. Mandatory non-empty (A6.2). Items must each be a
+        # non-empty string; junk items fail closed here.
         items_l, prov_l, bounds_l = _seq(items), _seq(provenance), _seq(bounds)
-        prov_obj = hasattr(provenance, "status") and hasattr(provenance, "nodes")
-        if not items_l or not bounds_l or (not prov_l and not prov_obj):
+        prov_graph = _is_provenance_graph(provenance)
+        prov_attempt = (hasattr(provenance, "status")
+                        and hasattr(provenance, "nodes"))
+        items_ok = bool(items_l) and all(
+            isinstance(i, str) and i.strip() for i in items_l)
+        # Empty real graph = empty provenance = mandatory, same as [].
+        prov_present = bool(prov_l) or prov_attempt or (
+            prov_graph and bool(getattr(provenance, "nodes", None)))
+        if prov_graph and not getattr(provenance, "nodes", None):
+            prov_present = False
+        if not items_ok or not bounds_l or not prov_present:
             return {"decision": "PAUSE", "stage": "mandatory",
-                    "reason": "items, provenance and bounds must be "
-                              "non-empty lists",
+                    "reason": "items (non-empty strings), provenance "
+                              "and bounds must be non-empty",
                     "evidence": None}
         # 3. Provenance full validation (A6.4).
         if not _provenance_full_ok(provenance, now):

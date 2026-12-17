@@ -35,8 +35,8 @@ import math
 
 def _is_num(v):
     """Finite number only: bool, NaN and +/-inf are malformed.
-    Lean times are finite naturals; NaN comparisons are all False,
-    so without this check NaN/inf times would fail open."""
+    Retained for anchor-window compatibility; decide() times are
+    Lean Nat (int >= 0) via _valid_nat, so float times fail closed."""
     return (isinstance(v, (int, float)) and not isinstance(v, bool)
             and math.isfinite(v))
 
@@ -70,9 +70,12 @@ def _detect_conflict(claims, conflicts):
             malformed = True
         else:
             for c in cl:
-                if _valid_conflict_entry(c):
-                    found.append(c)
-                else:
+                try:
+                    if _valid_conflict_entry(c):
+                        found.append(c)
+                    else:
+                        malformed = True
+                except Exception:
                     malformed = True
     if claims is not None:
         cl = _seq(claims)
@@ -81,25 +84,30 @@ def _detect_conflict(claims, conflicts):
         else:
             seen = {}
             for c in cl:
-                if isinstance(c, dict):
-                    if "value" not in c:
+                try:
+                    if isinstance(c, dict):
+                        if "value" not in c:
+                            malformed = True
+                            continue
+                        subject, value = c.get("subject"), c.get("value")
+                    elif isinstance(c, (list, tuple)) and len(c) == 2:
+                        subject, value = c
+                    else:
                         malformed = True
                         continue
-                    subject, value = c.get("subject"), c.get("value")
-                elif isinstance(c, (list, tuple)) and len(c) == 2:
-                    subject, value = c
-                else:
+                    if not isinstance(subject, str) or not subject.strip():
+                        malformed = True
+                        continue
+                    key = subject.strip().casefold()
+                    if key in seen and seen[key] != value:
+                        found.append({"subject": subject,
+                                      "values": [seen[key], value]})
+                    else:
+                        seen[key] = value
+                except Exception:
+                    # A hostile/broken entry (e.g. __eq__ raising)
+                    # is malformed; it never masks other entries.
                     malformed = True
-                    continue
-                if not isinstance(subject, str) or not subject.strip():
-                    malformed = True
-                    continue
-                key = subject.strip().casefold()
-                if key in seen and seen[key] != value:
-                    found.append({"subject": subject,
-                                  "values": [seen[key], value]})
-                else:
-                    seen[key] = value
     return (found or None), malformed
 
 
@@ -135,14 +143,25 @@ def _valid_id(v):
     return isinstance(v, str) and bool(v.strip())
 
 
+_MAX_ID_DIGITS = 18
+
+
 def _id_key(v):
-    """Canonical declared identity: 1, "1" and " 1 " are the same id;
-    "OrgA"/"orga"/" Bob " canonicalize strip+casefold, matching
-    registry/provenance/bound string handling elsewhere."""
-    if isinstance(v, int):
-        return ("id", str(v))
+    """Canonical declared identity, crash-proof. 1, "1", " 1 " and
+    "001" are the same id (leading zeros canonicalize; documented
+    over-canonicalization), but only bounded ASCII digit strings
+    (<= 18 digits) convert to int. Non-ASCII digits ("\u00b2",
+    Arabic-Indic) and overlong digit strings stay distinct strings
+    and never raise (int() on them would). Names canonicalize
+    strip+casefold ("OrgA"/"orga"/" Bob " same; casefold also maps
+    "stra\u00dfe" = "STRASSE", documented). Int ids key by value, so
+    huge ints never hit int-to-str digit limits."""
+    if isinstance(v, int) and not isinstance(v, bool):
+        return ("id", v)
     s = v.strip().casefold()
-    return ("id", str(int(s))) if s.isdigit() else ("id", s)
+    if s.isascii() and s.isdigit() and len(s) <= _MAX_ID_DIGITS:
+        return ("id", int(s))
+    return ("id", s)
 
 
 def _valid_nat(v):
@@ -178,9 +197,12 @@ def _detect_revision_conflict(revisions, kind):
         return [], True
     reps, malformed = [], False
     for r in entries:
-        rep = None
-        if isinstance(r, dict):
-            rep = _parse_rep(r.get("new_rep", r.get("newRep")))
+        try:
+            rep = None
+            if isinstance(r, dict):
+                rep = _parse_rep(r.get("new_rep", r.get("newRep")))
+        except Exception:
+            rep = None
         if rep is None:
             malformed = True
         else:
@@ -198,9 +220,8 @@ def _parse_structured_claim(c):
     subject, scope = c.get("subject"), c.get("scope")
     start, fin = c.get("start"), c.get("fin")
     kind = c.get("kind")
-    if not isinstance(subject, str) or not subject.strip():
-        return None
-    if not isinstance(scope, str) or not scope.strip():
+    # Empty subject/scope are valid Lean strings; exact equality decides.
+    if not isinstance(subject, str) or not isinstance(scope, str):
         return None
     if not _valid_nat(start) or not _valid_nat(fin):  # inverted interval allowed: Lean overlap a.start<=b.fin && b.start<=a.fin decides
         return None
@@ -209,7 +230,7 @@ def _parse_structured_claim(c):
     ktype = kind.get("type")
     if ktype == "bool":
         pred, val = kind.get("predicate"), kind.get("value")
-        if not isinstance(pred, str) or not pred.strip():
+        if not isinstance(pred, str):  # empty predicate is a Lean string
             return None
         if not isinstance(val, bool):
             return None
@@ -250,7 +271,10 @@ def _detect_structured_conflict(structured_claims):
         return [], True
     parsed, malformed = [], False
     for c in entries:
-        p = _parse_structured_claim(c)
+        try:
+            p = _parse_structured_claim(c)
+        except Exception:
+            p = None
         if p is None:
             malformed = True
         else:
@@ -264,22 +288,36 @@ def _detect_structured_conflict(structured_claims):
 
 def _detect_evidence_conflict(evidence_items, source_orgs):
     """Lean detectEvidenceConflictGeneral: pair with orgOf(source)
-    different AND claimsContradictGeneral. Org from entry "org" or
-    source_orgs mapping; fallback org = source itself (Lean orgOf
-    with no alias entry). Same-org contradiction is NOT a conflict."""
+    different AND claimsContradictGeneral. When source_orgs is
+    supplied it is the registry (Lean alias map): first canonical
+    mapping wins, entry "org" is ignored, unmapped source falls
+    back to itself, and a source whose registry entry is malformed
+    is excluded (malformed reported, no fallback-created conflict).
+    A non-dict source_orgs taints this detector: PAUSE malformed
+    unless a valid conflict exists elsewhere. With no registry,
+    entry "org" is the fallback, then the source itself."""
     if evidence_items is None and source_orgs is None:
         return [], False
     malformed = False
-    org_map = {}
-    if source_orgs is not None:
+    org_map, bad_keys = {}, set()
+    registry_supplied = source_orgs is not None
+    if registry_supplied:
         if not isinstance(source_orgs, dict):
-            malformed = True
-        else:
-            for k, v in source_orgs.items():
+            return [], True
+        for k, v in source_orgs.items():
+            try:
                 if _valid_id(k) and _valid_id(v):
-                    org_map[_id_key(k)] = _id_key(v)
+                    key = _id_key(k)
+                    if key not in org_map and key not in bad_keys:
+                        org_map[key] = _id_key(v)  # first match wins
                 else:
                     malformed = True
+                    if _valid_id(k):
+                        key = _id_key(k)
+                        if key not in org_map:
+                            bad_keys.add(key)
+            except Exception:
+                malformed = True
     if evidence_items is None:
         return [], malformed
     entries = _seq(evidence_items)
@@ -287,24 +325,30 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
         return [], True
     parsed = []
     for e in entries:
-        if not isinstance(e, dict):
+        try:
+            if not isinstance(e, dict):
+                malformed = True
+                continue
+            source, claim, time = e.get("source"), e.get("claim"), e.get("time")
+            if not _valid_id(source) or not isinstance(claim, str) \
+                    or not claim.strip() or not _valid_nat(time):
+                malformed = True
+                continue
+            org = e.get("org")
+            if org is not None and not _valid_id(org):
+                malformed = True
+                continue
+            skey = _id_key(source)
+            if registry_supplied:
+                if skey in bad_keys:
+                    malformed = True
+                    continue  # malformed registry entry: no fallback
+                org_key = org_map.get(skey, skey)
+            else:
+                org_key = _id_key(org) if org is not None else skey
+            parsed.append((org_key, claim))
+        except Exception:
             malformed = True
-            continue
-        source, claim, time = e.get("source"), e.get("claim"), e.get("time")
-        if not _valid_id(source) or not isinstance(claim, str) \
-                or not claim.strip() or not _valid_nat(time):
-            malformed = True
-            continue
-        org = e.get("org")
-        if org is not None and not _valid_id(org):
-            malformed = True
-            continue
-        # Registry mapping wins; per-entry org is fallback only when
-        # source_orgs has no mapping for this source (Lean orgOf).
-        org_key = org_map.get(_id_key(source),
-                              _id_key(org) if org is not None
-                              else _id_key(source))
-        parsed.append((org_key, claim))
     for i, (org_a, claim_a) in enumerate(parsed):
         for org_b, claim_b in parsed[i + 1:]:
             if org_a != org_b and _claims_contradict_general(claim_a, claim_b):
@@ -332,19 +376,24 @@ def _detect_attestation_conflict(attestations):
         return [], True
     parsed, malformed = [], False
     for a in entries:
-        if not isinstance(a, dict):
+        try:
+            if not isinstance(a, dict):
+                malformed = True
+                continue
+            kind, attestor = a.get("kind"), a.get("attestor")
+            claim = a.get("claim", a.get("evidence_claim"))
+            if claim is None and isinstance(a.get("evidence"), dict):
+                claim = a["evidence"].get("claim")
+            # str type-check before set membership: unhashable kind
+            # ([]/{}) is malformed, never a TypeError abort.
+            if not isinstance(kind, str) or kind not in _SAFEGUARD_KINDS \
+                    or not _valid_id(attestor) \
+                    or not isinstance(claim, str) or not claim.strip():
+                malformed = True
+                continue
+            parsed.append((kind, _id_key(attestor), claim))
+        except Exception:
             malformed = True
-            continue
-        kind, attestor = a.get("kind"), a.get("attestor")
-        claim = a.get("claim", a.get("evidence_claim"))
-        if claim is None and isinstance(a.get("evidence"), dict):
-            claim = a["evidence"].get("claim")
-        if kind not in _SAFEGUARD_KINDS \
-                or not _valid_id(attestor) \
-                or not isinstance(claim, str) or not claim.strip():
-            malformed = True
-            continue
-        parsed.append((kind, _id_key(attestor), claim))
     for i, (kind_a, att_a, claim_a) in enumerate(parsed):
         for kind_b, att_b, claim_b in parsed[i + 1:]:
             if kind_a == kind_b and att_a != att_b and \
@@ -380,14 +429,20 @@ def _detect_all_conflicts_a61(evidence_items, structured_claims,
     every detector runs, so malformed input to one source never masks
     a valid conflict from another."""
     found, malformed = [], False
-    for result in (
-            _detect_revision_conflict(revisions_v2, "revision_v2"),
-            _detect_structured_conflict(structured_claims),
-            _detect_evidence_conflict(evidence_items, source_orgs),
-            _detect_attestation_conflict(attestations),
-            _detect_revision_conflict(revisions, "revision_v1"),
-            _detect_policy_effect_conflict(policy, effect)):
-        hits, bad = result
+    # Each detector isolated: an exception/malformed input in one
+    # source never aborts the others and never masks a valid
+    # conflict. Conflict-first is absolute.
+    for fn, args in (
+            (_detect_revision_conflict, (revisions_v2, "revision_v2")),
+            (_detect_structured_conflict, (structured_claims,)),
+            (_detect_evidence_conflict, (evidence_items, source_orgs)),
+            (_detect_attestation_conflict, (attestations,)),
+            (_detect_revision_conflict, (revisions, "revision_v1")),
+            (_detect_policy_effect_conflict, (policy, effect))):
+        try:
+            hits, bad = fn(*args)
+        except Exception:
+            hits, bad = [], True
         found.extend(hits)
         malformed = malformed or bad
     return found, malformed
@@ -433,8 +488,8 @@ def _provenance_full_ok(provenance, now):
             return False
         t = p.get("time")
         at = auth.get("time") if auth is not p else t
-        if not _is_num(t) or not _is_num(at):
-            return False
+        if not _valid_nat(t) or not _valid_nat(at):
+            return False  # Lean Nat times: float/negative malformed
         if t > now or at > now:
             return False
         intro, appr = p.get("introduced_by"), p.get("approved_by")
@@ -467,11 +522,14 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
             return False
         kind, safeguard = b.get("kind"), b.get("safeguard")
         claim, bound_claim = b.get("claim"), b.get("bound_claim")
-        if not isinstance(safeguard, str) or not safeguard.strip():
-            return False
         if not isinstance(bound_claim, str) or not bound_claim.strip():
             return False
-        if not isinstance(kind, str) or not kind.strip():
+        # Bound kind/safeguard are Lean SafeguardKind: enum-checked
+        # (str type-check first; junk "Banana" fails, unhashable too).
+        if not isinstance(kind, str) or kind not in _SAFEGUARD_KINDS:
+            return False
+        if not isinstance(safeguard, str) \
+                or safeguard not in _SAFEGUARD_KINDS:
             return False
         if kind != safeguard:
             return False
@@ -482,8 +540,8 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
         if b.get("revoked") is not False:
             return False  # True or junk-truthy ("yes", 1) fails closed (Kimi C1)
         t, exp = b.get("time"), b.get("expiry")
-        if not _is_num(t) or not _is_num(exp):
-            return False
+        if not _valid_nat(t) or not _valid_nat(exp):
+            return False  # Lean Nat times: float/negative malformed
         if t > now or not now < exp:
             return False
         attestor, claimant = b.get("attestor"), b.get("claimant")
@@ -533,7 +591,10 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         # 1. Conflict first, before any Pause (A6.1). Malformed
         # entries never mask a valid conflict; they are reported
         # only when no conflict was found.
-        found, malformed = _detect_conflict(claims, conflicts)
+        try:
+            found, malformed = _detect_conflict(claims, conflicts)
+        except Exception:
+            found, malformed = None, True
         det_found, det_malformed = _detect_all_conflicts_a61(
             evidence_items, structured_claims, attestations, revisions,
             revisions_v2, policy, effect, source_orgs)
@@ -548,9 +609,9 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
             return {"decision": "PAUSE", "stage": "malformed",
                     "reason": "malformed claims/conflicts/detector inputs",
                     "evidence": None}
-        if not _is_num(now):
+        if not _valid_nat(now):
             return {"decision": "PAUSE", "stage": "malformed",
-                    "reason": "now must be a finite number",
+                    "reason": "now must be a Nat (int >= 0)",
                     "evidence": None}
         # 2. Mandatory non-empty (A6.2). Items must each be a
         # non-empty string; junk items fail closed here.

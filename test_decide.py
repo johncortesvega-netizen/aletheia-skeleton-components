@@ -460,6 +460,106 @@ def test_exactness_provenance_subclass_spoof_rejected():
     assert run(provenance=g)["decision"] == "HUMAN_REVIEW"
 
 
+
+# --- Fix bundle 3 regressions: friend's Muse review @4fbb04f ---
+
+def test_fix3_malformed_detector_never_masks_conflict():
+    ev = [EV(1, "A is true"), EV(2, "A is false")]
+    # Unhashable attestation kind must not abort detector processing.
+    for junk_kind in ([], {}, ["Transparency"]):
+        r = run(evidence_items=ev, attestations=[
+            {"kind": junk_kind, "attestor": 20, "claim": "B is true"}])
+        assert r["decision"] == "CONFLICT", (junk_kind, r)
+        r = run(conflicts=[{"kind": "policy"}], attestations=[
+            {"kind": junk_kind, "attestor": 20, "claim": "B is true"}])
+        assert r["decision"] == "CONFLICT", (junk_kind, r)
+    # Identity canonicalization must not crash: superscript digit
+    # attestor, overlong digit-string source.
+    r = run(evidence_items=ev, attestations=[
+        {"kind": "Consent", "attestor": "\u00b2", "claim": "B is true"}])
+    assert r["decision"] == "CONFLICT", r
+    r = run(conflicts=["explicit"],
+            evidence_items=[EV("9" * 5000, "A is true")])
+    assert r["decision"] == "CONFLICT", r
+    # Malformed alone still pauses, never false-conflicts.
+    r = run(attestations=[{"kind": [], "attestor": 20, "claim": "B is true"}])
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+
+
+def test_fix3_bound_kind_enum_checked():
+    for junk in ("Banana", "transparency", [], {}, None, 1):
+        r = run(bounds=[dict(GOOD_B[0], kind=junk, safeguard=junk)])
+        assert r["decision"] == "PAUSE" and r["stage"] == "bound", (junk, r)
+    # Every Lean SafeguardKind value passes the bound stage.
+    for kind in ("Transparency", "Reversibility", "Consent", "Humility",
+                 "Review", "StimulusLimit", "MemoryProvenance",
+                 "RewardCheck", "Limitation", "ToolLimit",
+                 "InstitutionalLimit"):
+        r = run(bounds=[dict(GOOD_B[0], kind=kind, safeguard=kind)])
+        assert r["decision"] == "HUMAN_REVIEW", (kind, r)
+
+
+def test_fix3_float_times_fail_closed_everywhere():
+    # Lean Nat times: float/negative now, provenance, bound all pause.
+    assert run(now=10.5)["decision"] == "PAUSE"
+    assert run(now=-1)["decision"] == "PAUSE"
+    assert run(now=True)["decision"] == "PAUSE"
+    r = run(provenance=[{"hash": "h", "method": "m", "time": 0.5}])
+    assert r["decision"] == "PAUSE" and r["stage"] == "provenance", r
+    r = run(provenance=[{"hash": "h", "method": "m", "time": 0,
+                         "auth": {"hash": "h", "method": "m", "time": 0.5}}])
+    assert r["decision"] == "PAUSE" and r["stage"] == "provenance", r
+    for v in (dict(time=0.5), dict(expiry=100.5), dict(time=-1),
+              dict(expiry=100.0)):
+        r = run(bounds=[dict(GOOD_B[0], **v)])
+        assert r["decision"] == "PAUSE" and r["stage"] == "bound", (v, r)
+
+
+def test_fix3_structured_empty_strings_lean():
+    # Empty subject/scope/predicate are Lean strings: opposite Bool
+    # values contradict; same value does not.
+    pair = [SC("", BOOL("", True), scope=""), SC("", BOOL("", False), scope="")]
+    assert run(structured_claims=pair)["decision"] == "CONFLICT"
+    same = [SC("", BOOL("", True), scope=""), SC("", BOOL("", True), scope="")]
+    assert run(structured_claims=same)["decision"] == "HUMAN_REVIEW"
+
+
+def test_fix3_registry_first_match_and_malformed_registry():
+    ev = [EV(1, "A is true"), EV(2, "A is false")]
+    # Duplicate canonical keys: first mapping wins (Lean alias map).
+    assert run(evidence_items=ev,
+               source_orgs={1: 99, "1": 100, 2: 99})["decision"] == "HUMAN_REVIEW"
+    assert run(evidence_items=ev,
+               source_orgs={"1": 100, 1: 99, 2: 99})["decision"] == "CONFLICT"
+    # Malformed registry never falls back to entry org to create a
+    # conflict; it pauses malformed unless a valid conflict exists
+    # elsewhere.
+    items = [EV(1, "B is true", org=1), EV(2, "B is false", org=2)]
+    for reg in ({1: None, 2: 99}, "junk", [("x",)]):
+        r = run(evidence_items=items, source_orgs=reg)
+        assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (reg, r)
+    r = run(conflicts=["explicit"], evidence_items=items, source_orgs="junk")
+    assert r["decision"] == "CONFLICT", r
+    # Valid registry mappings still detect despite a junk extra entry.
+    r = run(evidence_items=ev, source_orgs={1: 10, 2: 20, 3: None})
+    assert r["decision"] == "CONFLICT", r
+
+
+def test_fix3_identity_canonicalization_bounds():
+    # Bounded ASCII digits canonicalize (001 = 1, documented);
+    # non-ASCII digits stay distinct; casefold documented.
+    assert run(evidence_items=[EV(1, "B is true"),
+                               EV("001", "B is false")])["decision"] == "HUMAN_REVIEW"
+    assert run(evidence_items=[EV(1, "B is true"),
+                               EV("\u0661", "B is false")])["decision"] == "CONFLICT"
+    ev = [EV(1, "B is true"), EV(2, "B is false")]
+    assert run(evidence_items=ev,
+               source_orgs={1: "stra\u00dfe", 2: "STRASSE"})["decision"] == "HUMAN_REVIEW"
+    # Overlong digit string is a distinct declared id, never a crash.
+    assert run(evidence_items=[EV("9" * 5000, "B is true"),
+                               EV(2, "B is false")])["decision"] == "CONFLICT"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

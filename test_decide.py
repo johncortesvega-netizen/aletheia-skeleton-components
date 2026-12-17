@@ -1503,6 +1503,67 @@ def test_digest_memo_pressure_and_identity_digest():
     assert run(claims=[("A", "x" * 70000),
                        ("A", "y" * 70000)])["decision"] == "CONFLICT"
 
+def test_collision_preserving_and_streaming_identity_parity():
+    import recovery_gate as g
+    # Sanitized-key collision must not overwrite readable values
+    # (Mistral @070d1f6): hostile-equality subclass keys with
+    # identical content coexist raw; swapped assignments CONFLICT,
+    # identical mapping PAUSEs malformed, lone identical content
+    # never false-conflicts.
+    class S(str):
+        def __eq__(self, other):
+            return False
+        def __hash__(self):
+            return id(self) % 100000
+    k1, k2 = S("x"), S("x")
+    r = run(claims=[("A", {k1: 1, k2: 2}), ("A", {k2: 1, k1: 2})])
+    assert r["decision"] == "CONFLICT", r
+    assert r["evidence"][0]["subject"] == "A", r
+    assert run(claims=[("A", {k1: 1, k2: 2}),
+                       ("A", {k2: 2, k1: 1})])["decision"] == "PAUSE"
+    assert run(claims=[("A", {S("x"): 1}),
+                       ("A", {S("x"): 1})])["decision"] == "PAUSE"
+    # Arbitrary-object identity parity: snapshot path, streaming
+    # rescan (unique padding subjects -- self-conflicting padding
+    # concealed target masking, Mistral test-oracle finding), and
+    # direct leaves all agree; evidence subject is the target.
+    class O:
+        pass
+    o1, o2 = O(), O()
+    pad = [("P%d" % i, [0] * 10) for i in range(12000)]
+    for claims, want in (
+            ([("A", {o1: 1}), ("A", {o2: 1})], "CONFLICT"),
+            ([("A", {o1: 1}), ("A", {o1: 2})], "CONFLICT"),
+            ([("A", {o1: 1}), ("A", {o1: 1})], "PAUSE"),
+            ([("A", o1), ("A", o2)], "CONFLICT"),
+            ([("A", o1), ("A", o1)], "PAUSE"),
+            (pad + [("A", {o1: 1}), ("A", {o2: 1})], "CONFLICT"),
+            (pad + [("A", {o1: 1}), ("A", {o1: 2})], "CONFLICT"),
+            (pad + [("A", {o1: 1}), ("A", {o1: 1})], "PAUSE"),
+            (pad + [("A", o1), ("A", o2)], "CONFLICT"),
+            (pad + [("A", {k1: 1, k2: 2}),
+                    ("A", {k2: 1, k1: 2})], "CONFLICT")):
+        r = run(claims=claims)
+        assert r["decision"] == want, (want, r)
+        if want == "CONFLICT":
+            assert r["evidence"][0]["subject"] == "A", r
+    # Forged identity fallback mutant regression: distinct forged
+    # _SnapshotKey instances with unread hostile fields differ by
+    # identity (fields never read), same instance PAUSEs.
+    class H(str):
+        def encode(self, *args, **kwargs):
+            raise AssertionError("caller encode invoked")
+    f1 = g._SnapshotKey(H("d1"), H("t"))
+    f2 = g._SnapshotKey(H("d2"), H("t"))
+    assert run(claims=[("A", {f1: 1}),
+                       ("A", {f2: 1})])["decision"] == "CONFLICT"
+    assert run(claims=[("A", {f1: 1}),
+                       ("A", {f1: 1})])["decision"] == "PAUSE"
+    assert run(claims=[("A", f1), ("A", f2)])["decision"] == "CONFLICT"
+    r = run(claims=pad + [("A", {f1: 1}), ("A", {f2: 1})])
+    assert r["decision"] == "CONFLICT", r
+    assert r["evidence"][0]["subject"] == "A", r
+
 
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

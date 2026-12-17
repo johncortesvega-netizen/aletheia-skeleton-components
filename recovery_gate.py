@@ -199,7 +199,11 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
         # is ever invoked on them.
         if _valid_snapshot_key(v):
             return _SnapshotKey(v.digest, v.tag, _INTERNAL), True
-        return _SnapshotKey("forged-key",
+        # Hostile/unreadable fields: identity disposition (fields
+        # never read). Distinct forged instances differ, the same
+        # instance PAUSEs -- a constant tag collapsed distinct
+        # forged keys to PAUSE (Mistral mutant @070d1f6).
+        return _SnapshotKey("forged-key:%x" % id(v),
                             _type_tag(t), _INTERNAL), True
     if t is _SnapshotSet:
         if _valid_snapshot_set(v):
@@ -212,7 +216,7 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                 elems.append(snap)
                 bad = bad or ebad
             return _SnapshotSet(v.kind, elems, _INTERNAL), True
-        return _SnapshotKey("forged-set",
+        return _SnapshotKey("forged-set:%x" % id(v),
                             _type_tag(t), _INTERNAL), True
     if v is None or t is bool or t is float:
         return v, False
@@ -250,6 +254,38 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
         if n > _MAX_ENTRIES:
             malformed = True
         out = {}
+        _put_raw = {}  # sanitized key -> raw key object id
+        def _put(key, value, raw_id=None):
+            # Collision-preserving multiset: distinct raw keys
+            # with hostile equality can sanitize to the same
+            # _SnapshotKey; last-write-wins destroyed a readable
+            # value and masked CONFLICT to PAUSE (Mistral
+            # @070d1f6). Within a collision group both keys are
+            # identity-tagged (raw object id, fields unread), so
+            # swapped value assignments differ while the identical
+            # mapping PAUSEs malformed. A lone subclass key keeps
+            # content identity only: identical content in another
+            # claim still PAUSEs, never false-conflicts.
+            if type(key) is _SnapshotKey and raw_id is not None:
+                if key in _put_raw:
+                    first_id, first_key = _put_raw[key]
+                    if first_key is not None:
+                        renamed = _SnapshotKey(
+                            key.digest,
+                            "%s#id%x" % (key.tag, first_id), _INTERNAL)
+                        rebuilt = {}
+                        for ok, ov in dict.items(out):
+                            rebuilt[renamed if ok is first_key
+                                    else ok] = ov
+                        out.clear()
+                        out.update(rebuilt)
+                        _put_raw[key] = (first_id, None)
+                    key = _SnapshotKey(key.digest,
+                                       "%s#id%x" % (key.tag, raw_id),
+                                       _INTERNAL)
+                else:
+                    _put_raw[key] = (raw_id, key)
+            out[key] = value
         for i, (k, val) in enumerate(raw_iter):
             snap_val, bad = _snapshot(val, _budget, _depth + 1, _memo)
             if _budget[1]:
@@ -260,7 +296,7 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                     malformed = True
                 if type(k) is int and k.bit_length() > _MAX_INT_BITS:
                     malformed = True
-                out[k] = snap_val
+                _put(k, snap_val)
             elif type(k) in (tuple, frozenset) and _plain_key(k):
                 # Exact plain tuple key: hashing it invokes no caller
                 # code. A tuple/frozenset key containing a subclass
@@ -272,11 +308,12 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                     return {}, True
                 malformed = malformed or bad
                 try:
-                    out[snap_key] = snap_val
+                    _put(snap_key, snap_val)
                 except BaseException:
                     malformed = True
-                    out[_SnapshotKey("undigestible",
-                                     _type_tag(type(k)), _INTERNAL)] = snap_val
+                    _put(_SnapshotKey("undigestible",
+                                      _type_tag(type(k)), _INTERNAL),
+                         snap_val, id(k))
             else:
                 # Subclass/hostile key: never hash it. Preserve
                 # underlying content + type identity as a plain
@@ -291,14 +328,20 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                     kdigest, _kbad, _kht = _plain_digest(k, _memo,
                                                          _depth + 1)
                 except BaseException:
-                    # Non-digestible key (depth/non-finite/collision):
-                    # constant tag, so identical such keys PAUSE
-                    # malformed instead of false-conflicting on
-                    # object identity (buddy Muse @00be338 finding).
-                    # Differing unreadable keys collapse to PAUSE --
-                    # fail closed, never delegate.
-                    kdigest = "undigestible"
-                out[_SnapshotKey(kdigest, _type_tag(type(k)), _INTERNAL)] = snap_val
+                    # Non-digestible key (depth/non-finite): constant
+                    # tag, so identical such keys PAUSE malformed
+                    # instead of false-conflicting on object
+                    # identity (buddy Muse @00be338 finding).
+                    # Forged internal keys are the exception:
+                    # identity disposition, distinct instances
+                    # differ (Mistral mutant @070d1f6). Collision
+                    # with a sibling key is preserved by _put.
+                    if type(k) is _SnapshotKey:
+                        kdigest = "forged-key:%x" % id(k)
+                    else:
+                        kdigest = "undigestible"
+                _put(_SnapshotKey(kdigest, _type_tag(type(k)),
+                                  _INTERNAL), snap_val, id(k))
         return out, malformed
     if isinstance(v, (set, frozenset)):
         malformed = t not in (set, frozenset)
@@ -535,19 +578,25 @@ def _plain_digest(v, _memo=None, _depth=0):
     is exact (subclass tag incl. object id: distinct same-qualname
     subclasses never collapse, buddy Muse @50925dc); subclass
     containers hash by underlying content and flag malformed.
-    Raises ValueError for sanitization collisions (duplicate plain
-    key/element digest in a dict/set), depth limit, non-finite
-    floats, forged snapshot keys. Oversized scalars and arbitrary
-    object leaves digest by content/identity, flagged malformed."""
+    Raises ValueError for depth limit / non-finite floats.
+    Duplicate plain key/element digests are preserved as an
+    ordered multiset, never a collision rejection that masks a
+    conflict (Mistral @070d1f6). Oversized scalars, arbitrary
+    object leaves and forged snapshot keys digest by
+    content/identity, flagged malformed."""
     import hashlib as _hashlib
     if _depth > _MAX_DEPTH:
         raise ValueError("too deep")
     if _memo is None:
         _memo = {}  # identity memo: shared DAGs stay linear
     if type(v) is _SnapshotKey:
-        if not _valid_snapshot_key(v):
-            raise ValueError("forged snapshot key")
         h = _hashlib.sha256()
+        if not _valid_snapshot_key(v):
+            # Identity disposition, fields unread: distinct forged
+            # instances differ, same instance equal (PAUSE).
+            h.update(b"forged-snapshot-key\x00"
+                     + ("%x" % id(v)).encode())
+            return h.hexdigest(), True, 0
         h.update(b"snapshot-key\x00" + v.tag.encode() + b"\x00"
                  + v.digest.encode())
         return h.hexdigest(), True, 0
@@ -628,17 +677,26 @@ def _plain_digest(v, _memo=None, _depth=0):
             height = max(height, ht + 1)
             h.update(bytes.fromhex(d))
     elif kind == "dict":
-        pair_digests, seen_keys = [], set()
+        pair_rows, seen_keys, dup_kds = [], set(), set()
         for k, val in entries:
             kd, kbad, kht = _plain_digest(k, _memo, _depth + 1)
             if kd in seen_keys:
-                raise ValueError("sanitization collision")
+                dup_kds.add(kd)
             seen_keys.add(kd)
             vd, vbad, vht = _plain_digest(val, _memo, _depth + 1)
             malformed = malformed or kbad or vbad
             height = max(height, kht + 1, vht + 1)
-            pair_digests.append(_hashlib.sha256(
-                bytes.fromhex(kd) + bytes.fromhex(vd)).digest())
+            pair_rows.append((kd, vd, id(k)))
+        pair_digests = []
+        for kd, vd, raw_id in pair_rows:
+            ph = _hashlib.sha256(bytes.fromhex(kd)
+                                 + bytes.fromhex(vd))
+            if kd in dup_kds:
+                # Indistinguishable keys: raw identity separates
+                # swapped assignments (snapshot _put parity).
+                ph.update(b"duplicate-key-id\x00"
+                          + ("%x" % raw_id).encode())
+            pair_digests.append(ph.digest())
         for d in sorted(pair_digests):
             h.update(d)
     else:  # set / frozenset
@@ -648,8 +706,8 @@ def _plain_digest(v, _memo=None, _depth=0):
             malformed = malformed or bad
             height = max(height, ht + 1)
             elem_digests.append(bytes.fromhex(d))
-        if len(set(elem_digests)) != len(elem_digests):
-            raise ValueError("sanitization collision")
+        # Multiset: duplicate element digests preserved (count
+        # is hashed via n), never a collision rejection.
         for d in sorted(elem_digests):
             h.update(d)
     digest = h.hexdigest()
@@ -676,8 +734,9 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
     Exact builtin scalars/containers only, except scalar/container
     subclasses, converted by underlying content tagged by type
     identity (no class objects in receipts); subclass containers
-    and over-budget containers flag malformed. Sanitization
-    collisions are malformed, never a silent equality."""
+    and over-budget containers flag malformed. Duplicate
+    indistinguishable keys/elements are preserved as an ordered
+    multiset, never collapsed or rejected into masking."""
     if _depth > _MAX_DEPTH:
         raise ValueError("too deep")
     if _state is None:
@@ -687,7 +746,8 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
     _state[0] += 1
     if type(v) is _SnapshotKey:
         if not _valid_snapshot_key(v):
-            raise ValueError("forged snapshot key")
+            return ({"__type__": "forged_snapshot_key",
+                     "__identity__": "%x" % id(v)}, True)
         return ({"__type__": "snapshot_key",
                  "value": [v.tag, v.digest]}, True)
     try:
@@ -704,7 +764,14 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
         return {"__type__": tag, "value": plain}, False
     cont = _container_kind(v)
     if cont is None:
-        raise ValueError("non-plain claim value")
+        # Arbitrary object leaf: identity disposition, same as
+        # _plain_digest inside containers/keys. Direct leaves
+        # PAUSEd identical AND differing, and streaming rescan
+        # lost identity conflicts the snapshot path found
+        # (Mistral / buddy Muse @070d1f6). Malformed, never
+        # delegates; no caller method invoked.
+        digest, _bad, _ht = _plain_digest(v, _memo, _depth)
+        return {"__type__": "object", "__digest__": digest}, True
     kind, n, entries, malformed = cont
     if n > _MAX_ENTRIES or _state[0] > _MAX_PLAIN_NODES:
         # Oversized container, or plain-form node budget spent
@@ -723,19 +790,29 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
             malformed = malformed or bad
         return {"__type__": kind, "value": values}, malformed
     if kind == "dict":
-        pairs, seen_keys = [], set()
+        pairs, seen_keys, dup_kds = [], set(), set()
         for k, val in entries:
             kd, kbad, _ht = _plain_digest(k, _memo, _depth + 1)
             if kd in seen_keys:
-                raise ValueError("sanitization collision")
+                dup_kds.add(kd)
             seen_keys.add(kd)
             pk, pbad = _plain_value(k, _depth + 1, _memo, _state)
             pv, vbad = _plain_value(val, _depth + 1, _memo, _state)
             malformed = malformed or kbad or pbad or vbad
-            pairs.append((kd, [pk, pv]))
-        pairs.sort(key=lambda pair: pair[0])
+            pairs.append([kd, pk, pv, id(k)])
+        out_pairs = []
+        for kd, pk, pv, raw_id in pairs:
+            if kd in dup_kds:
+                # Identity-tag duplicate indistinguishable keys
+                # so swapped assignments conflict; identical
+                # mapping PAUSEs (snapshot _put parity).
+                pk = {"__type__": "duplicate_key", "value": pk,
+                      "__identity__": "%x" % raw_id}
+            out_pairs.append((kd, "%x" % raw_id
+                              if kd in dup_kds else "", [pk, pv]))
+        out_pairs.sort(key=lambda pair: (pair[0], pair[1]))
         return ({"__type__": "dict",
-                 "value": [pair for _kd, pair in pairs]}, malformed)
+                 "value": [pair[2] for pair in out_pairs]}, malformed)
     # set / frozenset: value is sorted element digests (plain,
     # bounded, order-independent); duplicate digest = collision.
     elem_digests = []
@@ -743,8 +820,7 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
         d, bad, _ht = _plain_digest(entry, _memo, _depth + 1)
         malformed = malformed or bad
         elem_digests.append(d)
-    if len(set(elem_digests)) != len(elem_digests):
-        raise ValueError("sanitization collision")
+    # Multiset preserved: duplicate digests kept, count visible.
     return {"__type__": kind, "value": sorted(elem_digests)}, malformed
 
 def _dict_get(v, key, default=None):

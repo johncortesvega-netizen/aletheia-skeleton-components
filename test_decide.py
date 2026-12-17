@@ -1417,17 +1417,18 @@ def test_forged_internal_forms_and_key_dag():
     r = run(claims=[("A", forged)], evidence_items=evidence)
     assert r["decision"] == "CONFLICT" and calls[0] == 0, (r, calls)
     assert len(evidence) == 40001
-    # Forged exact-field forms: malformed, never delegate; differing
-    # content still conflicts, identical content PAUSEs.
+    # Forged exact-field forms: identity disposition (Mistral
+    # @57528bb) -- distinct instances CONFLICT even with identical
+    # readable content, the same instance PAUSEs, never delegate.
     assert run(claims=[("A", g._SnapshotSet("set", [1])),
                        ("A", g._SnapshotSet("set", [1]))]
-               )["decision"] == "PAUSE"
+               )["decision"] == "CONFLICT"
     assert run(claims=[("A", g._SnapshotSet("set", [1])),
                        ("A", g._SnapshotSet("set", [2]))]
                )["decision"] == "CONFLICT"
     assert run(claims=[("A", {g._SnapshotKey("d1", "t"): 1}),
                        ("A", {g._SnapshotKey("d1", "t"): 1})]
-               )["decision"] == "PAUSE"
+               )["decision"] == "CONFLICT"
     assert run(claims=[("A", {g._SnapshotKey("d1", "t"): 1}),
                        ("A", {g._SnapshotKey("d2", "t"): 1})]
                )["decision"] == "CONFLICT"
@@ -1561,6 +1562,94 @@ def test_collision_preserving_and_streaming_identity_parity():
                        ("A", {f1: 1})])["decision"] == "PAUSE"
     assert run(claims=[("A", f1), ("A", f2)])["decision"] == "CONFLICT"
     r = run(claims=pad + [("A", {f1: 1}), ("A", {f2: 1})])
+    assert r["decision"] == "CONFLICT", r
+    assert r["evidence"][0]["subject"] == "A", r
+
+
+def test_forged_identity_unified_and_streaming_duplicate_key():
+    # Mistral @57528bb: distinct exact-field forged _SnapshotKey/
+    # _SnapshotSet with identical readable content PAUSEd instead of
+    # CONFLICT (content retained, identity dropped) in snapshot,
+    # digest and plain paths. Identity disposition is now unified:
+    # distinct forged instances differ, same instance PAUSEs, hostile
+    # fields unread (encode 0), small and streaming. Factory forms
+    # keep content semantics: identical real sets still delegate.
+    import recovery_gate as g
+    import json as _json
+    pad = [("P%d" % i, [0] * 10) for i in range(12000)]
+    calls = [0]
+
+    class H(str):
+        def encode(self, *a, **kw):
+            calls[0] += 1
+            raise AssertionError("caller encode invoked")
+
+    k1, k2 = g._SnapshotKey("d", "t"), g._SnapshotKey("d", "t")
+    s1, s2 = g._SnapshotSet("set", [1]), g._SnapshotSet("set", [1])
+    # Token-bearing caller construction is still forged.
+    t1 = g._SnapshotKey("d", "t", g._INTERNAL)
+    t2 = g._SnapshotKey("d", "t", g._INTERNAL)
+    for claims, want in (
+            ([("A", k1), ("A", k2)], "CONFLICT"),
+            ([("A", k1), ("A", k1)], "PAUSE"),
+            ([("A", s1), ("A", s2)], "CONFLICT"),
+            ([("A", s1), ("A", s1)], "PAUSE"),
+            ([("A", t1), ("A", t2)], "CONFLICT"),
+            ([("A", {k1: 1}), ("A", {k2: 1})], "CONFLICT"),
+            ([("A", {k1: 1}), ("A", {k1: 1})], "PAUSE"),
+            ([("A", {s1: 1}), ("A", {s2: 1})], "CONFLICT"),
+            ([("A", [k1]), ("A", [k2])], "CONFLICT"),
+            ([("A", {"x": s1}), ("A", {"x": s2})], "CONFLICT"),
+            ([("A", {1, 2}), ("A", {1, 2})], "HUMAN_REVIEW"),
+            ([("A", {1, 2}), ("A", frozenset({1, 2}))], "CONFLICT"),
+            (pad + [("A", k1), ("A", k2)], "CONFLICT"),
+            (pad + [("A", k1), ("A", k1)], "PAUSE"),
+            (pad + [("A", s1), ("A", s2)], "CONFLICT"),
+            (pad + [("A", s1), ("A", s1)], "PAUSE"),
+            (pad + [("A", {s1: 1}), ("A", {s2: 1})], "CONFLICT")):
+        r = run(claims=claims)
+        assert r["decision"] == want, (want, r)
+        if want == "CONFLICT":
+            assert r["evidence"][0]["subject"] == "A", r
+        _json.dumps(r, allow_nan=False)
+    # Hostile forged fields, small + streaming: fields unread.
+    h1, h2 = g._SnapshotKey(H("d"), H("t")), g._SnapshotKey(H("d"), H("t"))
+    hs1 = g._SnapshotSet(H("set"), [1])
+    hs2 = g._SnapshotSet(H("set"), [1])
+    for claims, want in (
+            ([("A", h1), ("A", h2)], "CONFLICT"),
+            ([("A", h1), ("A", h1)], "PAUSE"),
+            ([("A", hs1), ("A", hs2)], "CONFLICT"),
+            ([("A", hs1), ("A", hs1)], "PAUSE"),
+            (pad + [("A", hs1), ("A", hs2)], "CONFLICT"),
+            (pad + [("A", hs1), ("A", hs1)], "PAUSE"),
+            (pad + [("A", h1), ("A", h2)], "CONFLICT")):
+        r = run(claims=claims)
+        assert r["decision"] == want, (want, r)
+        assert calls[0] == 0, calls
+    # Surviving mutant streaming_duplicate_key_identity_removed
+    # (Mistral @57528bb): >1000-entry mapping forces the streaming
+    # digest path; duplicate indistinguishable keys must keep raw
+    # identity there, not only in the small plain-form path.
+    class S(str):
+        def __eq__(self, other):
+            return False
+        def __hash__(self):
+            return id(self) % 100000
+    dk1, dk2 = S("x"), S("x")
+    big_swap1 = {dk1: 1, dk2: 2}
+    big_swap2 = {dk2: 1, dk1: 2}
+    big_same = {dk1: 1, dk2: 2}
+    for i in range(1500):
+        big_swap1["k%d" % i] = i
+        big_swap2["k%d" % i] = i
+        big_same["k%d" % i] = i
+    r = run(claims=[("A", big_swap1), ("A", big_swap2)])
+    assert r["decision"] == "CONFLICT", r
+    assert r["evidence"][0]["subject"] == "A", r
+    assert run(claims=[("A", big_swap1),
+                       ("A", big_same)])["decision"] == "PAUSE"
+    r = run(claims=pad + [("A", big_swap1), ("A", big_swap2)])
     assert r["decision"] == "CONFLICT", r
     assert r["evidence"][0]["subject"] == "A", r
 

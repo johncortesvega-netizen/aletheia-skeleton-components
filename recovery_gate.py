@@ -34,6 +34,7 @@ def gate(registry_receipt_ok, provenance_status, anchor_verified, custody_manife
 # ---------------------------------------------------------------------------
 
 import math
+import weakref
 
 # --- Trust boundary / resource budgets (Mistral advice @8fa1ae8) -------
 # Parser boundary: decide() snapshots every channel into plain internal
@@ -82,7 +83,7 @@ class _SnapshotSet:
     CONFLICT (Mistral BROKE @692d7ee). An exact internal type
     cannot be produced by input data; a forged instance passed in
     directly is flagged malformed by _snapshot."""
-    __slots__ = ("kind", "elems", "_token")
+    __slots__ = ("kind", "elems", "_token", "__weakref__")
 
     def __init__(self, kind, elems, _token=None):
         self.kind = kind
@@ -98,7 +99,7 @@ class _SnapshotKey:
     string tag discarded content, masking key conflicts to PAUSE
     (Mistral BROKE @692d7ee). Hash/eq are ours over plain strings;
     caller __hash__ is never invoked."""
-    __slots__ = ("digest", "tag", "_token")
+    __slots__ = ("digest", "tag", "_token", "__weakref__")
 
     def __init__(self, digest, tag, _token=None):
         self.digest = digest
@@ -129,16 +130,56 @@ def _valid_snapshot_key(v):
     """Exact plain fields only, checked before any method call on
     them. A forged _SnapshotKey with hostile str-subclass fields
     ran encode() and cleared a later channel (Mistral @00be338)."""
-    return (type(v.digest) is str and type(v.tag) is str
-            and len(v.digest) <= _MAX_STR and len(v.tag) <= _MAX_STR)
+    try:
+        return (type(v.digest) is str and type(v.tag) is str
+                and len(v.digest) <= _MAX_STR
+                and len(v.tag) <= _MAX_STR)
+    except BaseException:
+        return False
 
 
 def _valid_snapshot_set(v):
     """Exact kind/elems only, before encode()/iteration. A forged
     _SnapshotSet with hostile kind ran encode() during digesting
     and cleared evidence before its re-scan (Mistral @00be338)."""
-    return (type(v.kind) is str and v.kind in ("set", "frozenset")
-            and type(v.elems) is list)
+    try:
+        return (type(v.kind) is str and v.kind in ("set", "frozenset")
+                and type(v.elems) is list)
+    except BaseException:
+        return False
+
+
+# Only factory-created forms are internal. A caller-constructed
+# _SnapshotKey/_SnapshotSet is forged even with exact plain fields
+# (or a copied _INTERNAL token): distinct forged instances with
+# identical readable content PAUSEd instead of CONFLICT, because
+# snapshot/digest/plain paths retained content and dropped identity
+# (Mistral @57528bb). Forged forms therefore get identity
+# disposition everywhere -- distinct instances differ, the same
+# instance PAUSEs, fields unread -- while factory forms keep
+# content semantics (identical real sets still delegate).
+# Registry is id -> weakref, checked by identity: a forged exact-
+# field instance can never eq-match its way in.
+_INTERNAL_FORMS = weakref.WeakValueDictionary()
+
+
+def _make_key(digest, tag):
+    obj = _SnapshotKey(digest, tag, _INTERNAL)
+    _INTERNAL_FORMS[id(obj)] = obj
+    return obj
+
+
+def _make_set(kind, elems):
+    obj = _SnapshotSet(kind, elems, _INTERNAL)
+    _INTERNAL_FORMS[id(obj)] = obj
+    return obj
+
+
+def _is_internal_form(v):
+    try:
+        return _INTERNAL_FORMS.get(id(v)) is v
+    except BaseException:
+        return False
 
 
 def _plain_key(k, _depth=0):
@@ -193,31 +234,27 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
         return None, True
     t = type(v)
     if t is _SnapshotKey:
-        # Forged internal form: malformed. Retain only exact plain
-        # fields (content preserved for conflict comparison);
-        # hostile fields are discarded unread -- no caller method
-        # is ever invoked on them.
-        if _valid_snapshot_key(v):
-            return _SnapshotKey(v.digest, v.tag, _INTERNAL), True
-        # Hostile/unreadable fields: identity disposition (fields
-        # never read). Distinct forged instances differ, the same
-        # instance PAUSEs -- a constant tag collapsed distinct
-        # forged keys to PAUSE (Mistral mutant @070d1f6).
-        return _SnapshotKey("forged-key:%x" % id(v),
-                            _type_tag(t), _INTERNAL), True
+        # Factory form: content retained. Forged form (caller-
+        # constructed, exact fields or hostile): identity
+        # disposition, fields never read -- distinct instances
+        # differ, the same instance PAUSEs (Mistral @57528bb).
+        if _is_internal_form(v) and _valid_snapshot_key(v):
+            return _make_key(v.digest, v.tag), True
+        return _make_key("forged-key:%x" % id(v),
+                            _type_tag(t)), True
     if t is _SnapshotSet:
-        if _valid_snapshot_set(v):
+        if _is_internal_form(v) and _valid_snapshot_set(v):
             elems, bad = [], True
             for entry in list.__iter__(v.elems):
                 snap, ebad = _snapshot(entry, _budget, _depth + 1,
                                        _memo)
                 if _budget[1]:
-                    return _SnapshotSet("set", [], _INTERNAL), True
+                    return _make_set("set", []), True
                 elems.append(snap)
                 bad = bad or ebad
-            return _SnapshotSet(v.kind, elems, _INTERNAL), True
-        return _SnapshotKey("forged-set:%x" % id(v),
-                            _type_tag(t), _INTERNAL), True
+            return _make_set(v.kind, elems), True
+        return _make_key("forged-set:%x" % id(v),
+                            _type_tag(t)), True
     if v is None or t is bool or t is float:
         return v, False
     if t is int:
@@ -270,9 +307,9 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                 if key in _put_raw:
                     first_id, first_key = _put_raw[key]
                     if first_key is not None:
-                        renamed = _SnapshotKey(
+                        renamed = _make_key(
                             key.digest,
-                            "%s#id%x" % (key.tag, first_id), _INTERNAL)
+                            "%s#id%x" % (key.tag, first_id))
                         rebuilt = {}
                         for ok, ov in dict.items(out):
                             rebuilt[renamed if ok is first_key
@@ -280,9 +317,8 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                         out.clear()
                         out.update(rebuilt)
                         _put_raw[key] = (first_id, None)
-                    key = _SnapshotKey(key.digest,
-                                       "%s#id%x" % (key.tag, raw_id),
-                                       _INTERNAL)
+                    key = _make_key(key.digest,
+                                       "%s#id%x" % (key.tag, raw_id))
                 else:
                     _put_raw[key] = (raw_id, key)
             out[key] = value
@@ -311,8 +347,8 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                     _put(snap_key, snap_val)
                 except BaseException:
                     malformed = True
-                    _put(_SnapshotKey("undigestible",
-                                      _type_tag(type(k)), _INTERNAL),
+                    _put(_make_key("undigestible",
+                                      _type_tag(type(k))),
                          snap_val, id(k))
             else:
                 # Subclass/hostile key: never hash it. Preserve
@@ -340,8 +376,8 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                         kdigest = "forged-key:%x" % id(k)
                     else:
                         kdigest = "undigestible"
-                _put(_SnapshotKey(kdigest, _type_tag(type(k)),
-                                  _INTERNAL), snap_val, id(k))
+                _put(_make_key(kdigest, _type_tag(type(k))),
+                     snap_val, id(k))
         return out, malformed
     if isinstance(v, (set, frozenset)):
         malformed = t not in (set, frozenset)
@@ -350,18 +386,18 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
             n = set.__len__(v) if is_set else frozenset.__len__(v)
             raw_iter = set.__iter__(v) if is_set else frozenset.__iter__(v)
         except BaseException:
-            return _SnapshotSet("set", [], _INTERNAL), True
+            return _make_set("set", []), True
         if n > _MAX_ENTRIES:
             malformed = True
         elems = []
         for entry in raw_iter:
             snap, bad = _snapshot(entry, _budget, _depth + 1, _memo)
             if _budget[1]:
-                return _SnapshotSet("set", [], _INTERNAL), True
+                return _make_set("set", []), True
             elems.append(snap)
             malformed = malformed or bad
-        return _SnapshotSet("set" if is_set else "frozenset",
-                            elems, _INTERNAL), malformed
+        return _make_set("set" if is_set else "frozenset",
+                            elems), malformed
     # Subclass scalar / arbitrary object: retain reference, detectors
     # exact-type-check before use; generic-claim sanitizer tags it.
     return v, False
@@ -382,14 +418,14 @@ def _json_plain(v, _depth=0, _state=None):
         return {"__truncated__": True}
     t = type(v)
     if t is _SnapshotSet:
-        if not _valid_snapshot_set(v):
-            return {"__forged_snapshot_set__": True}
+        if not (_is_internal_form(v) and _valid_snapshot_set(v)):
+            return {"__forged_snapshot_set__": "%x" % id(v)}
         return [_json_plain(x, _depth + 1, _state)
                 for x in list.__getitem__(v.elems,
                                           slice(_MAX_ENTRIES))]
     if t is _SnapshotKey:
-        if not _valid_snapshot_key(v):
-            return {"__forged_snapshot_key__": True}
+        if not (_is_internal_form(v) and _valid_snapshot_key(v)):
+            return {"__forged_snapshot_key__": "%x" % id(v)}
         return {"__snapshot_key__": v.digest, "__key_type__": v.tag}
     if v is None or t is bool:
         return v
@@ -412,7 +448,8 @@ def _json_plain(v, _depth=0, _state=None):
                 break
             if type(k) is str:
                 key = k
-            elif type(k) is _SnapshotKey and _valid_snapshot_key(k):
+            elif type(k) is _SnapshotKey and _is_internal_form(k) \
+                    and _valid_snapshot_key(k):
                 key = "__snapshot_key_%s" % k.digest
             else:
                 key = "__key_%d_%s" % (i, type(k).__qualname__)
@@ -547,10 +584,12 @@ def _container_kind(v):
     are never hashed."""
     t = type(v)
     if t is _SnapshotSet:
-        if not _valid_snapshot_set(v):
-            return None  # forged hostile fields: non-plain, unread
+        if not (_is_internal_form(v) and _valid_snapshot_set(v)):
+            # Forged form: identity leaf in digest/plain paths,
+            # fields unread, never content-compared.
+            return None
         return (v.kind, list.__len__(v.elems),
-                list.__iter__(v.elems), v._token is not _INTERNAL)
+                list.__iter__(v.elems), False)
     if isinstance(v, list):
         return "list", list.__len__(v), list.__iter__(v), t is not list
     if isinstance(v, tuple):
@@ -591,7 +630,7 @@ def _plain_digest(v, _memo=None, _depth=0):
         _memo = {}  # identity memo: shared DAGs stay linear
     if type(v) is _SnapshotKey:
         h = _hashlib.sha256()
-        if not _valid_snapshot_key(v):
+        if not (_is_internal_form(v) and _valid_snapshot_key(v)):
             # Identity disposition, fields unread: distinct forged
             # instances differ, same instance equal (PAUSE).
             h.update(b"forged-snapshot-key\x00"
@@ -745,7 +784,7 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
         _memo = {}
     _state[0] += 1
     if type(v) is _SnapshotKey:
-        if not _valid_snapshot_key(v):
+        if not (_is_internal_form(v) and _valid_snapshot_key(v)):
             return ({"__type__": "forged_snapshot_key",
                      "__identity__": "%x" % id(v)}, True)
         return ({"__type__": "snapshot_key",

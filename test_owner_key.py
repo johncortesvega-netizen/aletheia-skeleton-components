@@ -5,8 +5,19 @@ Johnny's test receipt: the message below signed with the pinned owner key
 a tampered message or signature, and a missing or malformed pin, must not.
 """
 
+import shutil
 import tempfile
 from pathlib import Path
+
+# Native dependency: ssh-keygen (OpenSSH). Marked explicitly
+# (Mistral finding @50925dc): when absent, owner_key fails closed
+# by design, so only the positive-verification assertions are
+# skipped with a printed marker; every fail-closed assertion
+# below still runs. CI installs openssh-client, so CI never skips.
+SSH_KEYGEN = shutil.which("ssh-keygen")
+if SSH_KEYGEN is None:
+    print("SKIP native ssh-keygen absent: positive owner-signature "
+          "verification unverified in this environment")
 
 from owner_key import verify_owner_signature
 
@@ -21,8 +32,11 @@ RYVT3hAv2C3erCqZ1+G3OmCojiDg==
 """
 
 # Good signature verifies against the pinned OWNER_PUBLIC_KEY.txt.
-assert verify_owner_signature(MESSAGE, SIGNATURE) is True
-assert verify_owner_signature(MESSAGE.encode("utf-8"), SIGNATURE) is True
+if SSH_KEYGEN is not None:
+    assert verify_owner_signature(MESSAGE, SIGNATURE) is True
+    assert verify_owner_signature(MESSAGE.encode("utf-8"), SIGNATURE) is True
+else:
+    assert verify_owner_signature(MESSAGE, SIGNATURE) is False  # fail closed
 
 # Tampered message fails.
 assert verify_owner_signature("aletheia test receipt tampered\n", SIGNATURE) is False

@@ -675,8 +675,9 @@ def test_registry_strict_first_match_and_empty_registry():
     diff = [EV(1, "B is true", org=1), EV(2, "B is false", org=2)]
     assert run(evidence_items=diff, source_orgs={})["decision"] == "CONFLICT"
     assert run(source_orgs={})["decision"] == "HUMAN_REVIEW"
-    # Hostile registry dict raising mid-items: mappings already
-    # yielded still detect; unknown sources never fallback-conflict.
+    # Mega trust boundary: caller items() is never invoked. A dict
+    # subclass with empty underlying storage is malformed; entry-org
+    # view still detects (EV orgs differ), unknown never invents.
     class BadDict(dict):
         def items(self):
             yield (1, 10)
@@ -687,8 +688,9 @@ def test_registry_strict_first_match_and_empty_registry():
         def items(self):
             yield (1, 99)
             raise RuntimeError("boom")
+    # Union view: malformed registry cannot mask entry-org conflict.
     r = run(evidence_items=ev, source_orgs=BadDictEarly())
-    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    assert r["decision"] == "CONFLICT", r
     r = run(conflicts=["explicit"], evidence_items=ev,
             source_orgs=BadDictEarly())
     assert r["decision"] == "CONFLICT", r
@@ -788,8 +790,11 @@ def test_mistral_keyboard_interrupt_iterator_never_escapes():
         def __iter__(self):
             yield {"kind": "policy"}
             raise KeyboardInterrupt
-    # Conflict already yielded wins; interrupt treated as malformed.
-    assert run(conflicts=KIList())["decision"] == "CONFLICT"
+    # Mega trust boundary: caller __iter__ never runs, so yielded-only
+    # entries are not recovered; underlying storage is. Interrupt
+    # therefore cannot escape or mask anything.
+    assert run(conflicts=KIList())["decision"] == "PAUSE"
+    assert run(conflicts=KIList([{"kind": "policy"}]))["decision"] == "CONFLICT"
     class KIClaims(list):
         def __iter__(self):
             yield ("A", True)
@@ -1013,8 +1018,142 @@ def test_big_owner_pin_bounded_and_posixpath_and_evidence():
     r = run(conflicts=[{"kind": "policy", "note": _HostileStr("x")}])
     assert r["decision"] == "CONFLICT", r
     note = r["evidence"][0]["note"]
-    assert type(note) is tuple and note[1] == "x", r["evidence"]
-    assert note == note  # comparison cannot raise
+    # Mega: strict-JSON evidence, no class/tuple objects retained.
+    assert note == {"__type__": "subclass:_HostileStr", "value": "x"}, r["evidence"]
+    import json as _json
+    _json.dumps(r, allow_nan=False)
+
+
+
+# --- Mega trust-boundary bundle @8fa1ae8 (Mistral advice + buddy) ---
+
+def test_mega_snapshot_side_effect_cannot_mask_other_channel():
+    evidence = [EV(1, "B is true"), EV(2, "B is false")]
+    class ClearingClaims(list):
+        def __iter__(self):
+            evidence.clear()
+            raise RuntimeError("boom")
+    r = run(claims=ClearingClaims(), evidence_items=evidence)
+    assert r["decision"] == "CONFLICT", r
+    evidence2 = [EV(1, "B is true"), EV(2, "B is false")]
+    class ClearingDict(dict):
+        def items(self):
+            evidence2.clear()
+            raise RuntimeError("boom")
+    r = run(evidence_items=evidence2, source_orgs=ClearingDict())
+    assert r["decision"] == "CONFLICT", r
+
+
+def test_mega_receipts_strict_json_and_budgets():
+    import json as _json
+    for kw in (dict(claims=[("A", True), ("A", False)]),
+               dict(conflicts=[{"kind": "x", "v": b"bytes"}]),
+               dict(conflicts=[{"kind": "x", "v": float("nan")}]),
+               dict(claims=[("A", {"x": 1}), ("A", {"x": 2})])):
+        r = run(**kw)
+        _json.dumps(r, allow_nan=False)  # must not raise
+    # Huge int / huge string / huge channel: PAUSE, never delegate.
+    assert run(claims=[("A", 10 ** 5000)])["decision"] == "PAUSE"
+    assert run(claims=[("A", "x" * 100000)])["decision"] == "PAUSE"
+    assert run(claims=[("A", 1)] * 5000)["decision"] == "PAUSE"
+    assert run(evidence_items=[EV(1, "B is true")] * 5000)["decision"] == "PAUSE"
+    # Ledger NaN / bytes payload rejected, state unchanged.
+    from receipts import Ledger
+    led = Ledger()
+    led.append("a", "alice", {"x": 1})
+    for bad in ({"x": float("nan")}, {"x": b"b"}, {"x": 10 ** 5000}):
+        try:
+            led.append("b", "bob", bad)
+            raise AssertionError("bad payload accepted")
+        except ValueError:
+            pass
+    assert len(led.chain) == 1 and led.verify() is True
+    _json.dumps(led.chain, allow_nan=False)
+    led.chain[0]["payload"] = {"x": float("nan")}
+    assert led.verify() is False
+
+
+def test_mega_generic_sanitization_no_collapse():
+    class K(str):
+        pass
+    # Distinct hostile subclass keys collapsing in sanitization:
+    # malformed PAUSE or CONFLICT, never HUMAN_REVIEW.
+    d1 = {K("a"): 1, K("a"): 1}  # actually one key in dict
+    r = run(claims=[("A", {K("x"): 1, "x": 1}), ("A", {"x": 1})])
+    assert r["decision"] in ("PAUSE", "CONFLICT"), r
+    # Plain control still conflicts.
+    assert run(claims=[("A", {"x": 1, "y": 2}),
+                       ("A", {"x": 1})])["decision"] == "CONFLICT"
+
+
+def test_mega_provenance_subclass_id_deps_state_neutral():
+    g = Provenance()
+    g.add("doc", "alice", "bob")
+    class S(str):
+        pass
+    assert g.add(S("doc"), "mallory", "mallory") is False
+    assert g.chain("doc") == ["doc"]
+    assert g.add([], "alice", "bob") is False
+    assert list(g.nodes) == ["doc"]
+    class LyingDeps(list):
+        def __iter__(self):
+            return iter(["missing"])
+    g2 = Provenance()
+    g2.add("root", "alice", "bob")
+    assert g2.add("child", "alice", "bob", LyingDeps(["root"])) is False
+    assert "child" not in g2.nodes
+    assert g2.status("child") == "PAUSE"
+
+
+def test_mega_registry_hostile_dict_entry_org_union():
+    class LyingDict(dict):
+        def items(self):
+            return iter(())
+    ev = [EV(1, "B is true", org=10), EV(2, "B is false", org=20)]
+    r = run(evidence_items=ev, source_orgs=LyingDict({1: 99, 2: 99}))
+    assert r["decision"] == "CONFLICT", r
+
+
+def test_mega_anchor_strict_state_atomic_fifo():
+    import os, tempfile, time as _time
+    from anchor import AnchorVerifier, checkpoint as _cp
+    for bad_strict in ("yes", 1, None):
+        try:
+            AnchorVerifier("k1", strict=bad_strict)
+            raise AssertionError("junk strict accepted")
+        except ValueError:
+            pass
+    class HostileBool:
+        def __bool__(self):
+            raise RuntimeError("boom")
+    try:
+        AnchorVerifier("k1", strict=HostileBool())
+        raise AssertionError("hostile strict accepted")
+    except ValueError:
+        pass
+    # Malformed restore raises, never resets replay.
+    v = AnchorVerifier("k1", strict=False)
+    cp = _cp("ledger-1", "w1", witness_key="k1", seq=1, nonce="n1")
+    now = int(_time.time())
+    assert v.verify(cp, "ledger-1", now=now) is True
+    assert v.verify(cp, "ledger-1", now=now) is False  # replay
+    for bad_state in ([], {}, {"seen_nonces": "junk"},
+                      {"min_seq": "x"}, {"latest_head": 123},
+                      {"unknown": 1}):
+        try:
+            AnchorVerifier.from_state("k1", bad_state, strict=False)
+            # {} is a valid empty state shape; others must raise.
+            assert bad_state == {}, bad_state
+        except ValueError:
+            assert bad_state != {}
+    restored = AnchorVerifier.from_state("k1", v.state(), strict=False)
+    assert restored.verify(cp, "ledger-1", now=now) is False
+    # FIFO pin fails closed fast.
+    from owner_key import load_pinned_owner_key
+    with tempfile.TemporaryDirectory() as tmp:
+        fifo = os.path.join(tmp, "fifo")
+        os.mkfifo(fifo)
+        assert load_pinned_owner_key(fifo) is None
 
 
 if __name__ == "__main__":

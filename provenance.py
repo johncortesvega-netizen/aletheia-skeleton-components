@@ -28,29 +28,36 @@ class Provenance:
         self.nodes = {}
 
     def add(self, id_, introduced_by, approved_by, depends_on=None):
+        """Add a node. Malformed id/deps are state-neutral: return
+        False, change nothing, never invoke caller hash/eq/iter
+        (subclass id overwriting history / hidden dependency view /
+        malformed sentinel -- Mistral+buddy BROKE @8fa1ae8).
+        Duplicate exact id raises ValueError (history preserved).
+        Malformed person strings are stored and PAUSE in chain(),
+        preserving documented reasons; exact-type check means their
+        strip/casefold code never runs."""
         if type(self.nodes) is not dict:
-            self.nodes = {}
-        if type(id_) is str and id_ in self.nodes:
+            return False
+        if type(id_) is not str or not id_ or len(id_) > 65536:
+            return False
+        if id_ in self.nodes:
             raise ValueError("duplicate provenance id: %r" % (id_,))
         if depends_on is None:
             deps = []
         elif type(depends_on) is str:
             deps = [depends_on]
         elif type(depends_on) in (list, tuple):
-            deps = list(depends_on)  # copy: caller mutation must not rewrite history
-        elif isinstance(depends_on, list):
-            deps = list(list.__iter__(depends_on))  # underlying, lying __iter__ bypassed
-        elif isinstance(depends_on, tuple):
-            deps = list(tuple.__iter__(depends_on))
+            if len(depends_on) > 10000:
+                return False
+            deps = list(depends_on)
         else:
-            deps = depends_on  # malformed: chain() PAUSEs, never raises here
-        try:
-            self.nodes[id_] = {"by": introduced_by, "approved": approved_by, "deps": deps}
-        except BaseException:
-            # Unhashable/hostile id: store under a malformed sentinel
-            # key so status() PAUSEs instead of add() raising.
-            self.nodes[("malformed-id", len(self.nodes))] = {
-                "by": introduced_by, "approved": approved_by, "deps": deps}
+            return False  # subclass/other container: no caller code
+        if any(type(d) is not str or not d or len(d) > 65536
+               for d in deps):
+            return False
+        self.nodes[id_] = {"by": introduced_by,
+                           "approved": approved_by, "deps": deps}
+        return True
 
     def chain(self, id_, visiting=None, visited=None):
         try:
@@ -61,8 +68,20 @@ class Provenance:
     def _chain(self, id_, visiting=None, visited=None):
         if type(self.nodes) is not dict:
             return {"status": "PAUSE", "reason": "malformed_nodes", "at": None}
-        visiting = set(visiting) if type(visiting) in (set, frozenset, list, tuple) else set()
-        visited = set(visited) if type(visited) in (set, frozenset, list, tuple) else set()
+        def _exact_str_set(v):
+            if type(v) not in (set, frozenset, list, tuple):
+                return set()
+            items = list(v)
+            if len(items) > 100000 or any(type(x) is not str for x in items):
+                return None
+            return set(items)
+        visiting = _exact_str_set(visiting)
+        visited = _exact_str_set(visited)
+        if visiting is None or visited is None:
+            return {"status": "PAUSE", "reason": "malformed", "at": None}
+        if len(self.nodes) > 100000:
+            return {"status": "PAUSE", "reason": "malformed_nodes", "at": None}
+        nodes = dict(dict.items(self.nodes))  # snapshot, exact dict only
         out = []
         stack = [(id_, 0)]  # (node, next dependency index); explicit stack, no recursion
         while stack:
@@ -75,9 +94,9 @@ class Provenance:
                     continue
                 if node in visiting:
                     return {"status": "PAUSE", "reason": "cycle", "at": node}
-                if node not in self.nodes:
+                if node not in nodes:
                     return {"status": "PAUSE", "reason": "missing_dependency", "at": node}
-                record = self.nodes[node]
+                record = nodes[node]
                 if type(record) is not dict:
                     return {"status": "PAUSE", "reason": "malformed_node", "at": node}
                 approved = record.get("approved")
@@ -90,12 +109,14 @@ class Provenance:
                     return {"status": "PAUSE", "reason": "self_approved", "at": node}
                 visiting.add(node)
                 out.append(node)
-            deps = self.nodes[node].get("deps")
+            deps = nodes[node].get("deps") if type(nodes[node]) is dict else None
             if deps is None:
                 deps = []
             elif type(deps) is str:
                 deps = [deps]
             elif type(deps) in (list, tuple):
+                if len(deps) > 10000:
+                    return {"status": "PAUSE", "reason": "malformed_dependency", "at": node}
                 deps = list(deps)
             else:
                 return {"status": "PAUSE", "reason": "malformed_dependency", "at": node}
@@ -125,9 +146,11 @@ class Provenance:
             if target is None:
                 if type(self.nodes) is not dict or not self.nodes:
                     return "PAUSE"
+                keys = list(dict.keys(self.nodes))
+                if len(keys) > 100000 or any(type(k) is not str for k in keys):
+                    return "PAUSE"
                 return "OK" if all(
-                    type(self.chain(node_id)) is list
-                    for node_id in list(self.nodes)
+                    type(self.chain(node_id)) is list for node_id in keys
                 ) else "PAUSE"
             result = self.chain(target)
             return "OK" if type(result) is list and result else "PAUSE"

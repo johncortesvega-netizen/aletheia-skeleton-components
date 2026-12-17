@@ -16,6 +16,8 @@ missing ``ssh-keygen``, timeout -- returns ``False``.
 
 import base64
 import binascii
+import os
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -62,10 +64,27 @@ def load_pinned_owner_key(pin_path=None):
     else:
         return None
     try:
-        # Bounded read: special/huge files (/dev/zero) fail closed
-        # instead of hanging/exhausting memory (buddy Muse BROKE).
-        with open(path, "rb") as fh:
-            raw = fh.read(_MAX_PIN_BYTES + 1)
+        # Non-blocking open + regular-file check + bounded read:
+        # FIFO with no writer, /dev/zero and huge files fail closed
+        # immediately instead of hanging (buddy+Mistral BROKE).
+        path_str = os.fspath(path)
+        if type(path_str) is not str or not path_str or len(path_str) > 4096 \
+                or "\x00" in path_str:
+            return None
+        fd = os.open(path_str, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            chunks, total = [], 0
+            while total <= _MAX_PIN_BYTES:
+                chunk = os.read(fd, _MAX_PIN_BYTES + 1 - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
         if len(raw) > _MAX_PIN_BYTES:
             return None
         text = raw.decode("ascii")
@@ -116,6 +135,8 @@ def verify_owner_signature(message, signature, pin_path=None):
     message_bytes = _as_bytes(message)
     signature_bytes = _as_bytes(signature)
     if message_bytes is None or signature_bytes is None:
+        return False
+    if len(message_bytes) > 1048576:
         return False
     if not signature_bytes or len(signature_bytes) > _MAX_SIGNATURE_BYTES:
         return False

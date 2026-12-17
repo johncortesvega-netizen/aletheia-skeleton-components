@@ -26,7 +26,7 @@ def _canon(value):
     """
     # Exact str only: subclass strip/casefold spoofs and non-str
     # values are unknown (None), never independent (Mistral5).
-    if type(value) is str:
+    if type(value) is str and len(value) <= 65536:
         return str.casefold(str.strip(value)) or None
     return None
 
@@ -86,7 +86,7 @@ class Registry:
             return False
 
     def map_source(self, source, org, upstream=None):
-        if type(source) is not str or not str.strip(source):
+        if type(source) is not str or len(source) > 65536 or not str.strip(source):
             raise ValueError("source must be a non-empty exact str")
         org = _canon(org)
         upstream = _canon(upstream)  # explicit: None clears, unknown != independent
@@ -103,7 +103,8 @@ class Registry:
         self.version += 1
 
     def dispute(self, source, by="unknown", why=""):
-        if type(source) is not str or type(by) is not str or type(why) is not str:
+        if (type(source) is not str or type(by) is not str or type(why) is not str
+                or len(source) > 65536 or len(by) > 65536 or len(why) > 65536):
             return False
         self.disputed.add(source)
         self.version += 1
@@ -166,19 +167,37 @@ class Registry:
         return _canon(self.upstream.get(source))  # None = unknown
 
     def receipt(self):
-        data = json.dumps(
-            {
-                "alias": self.alias,
-                "upstream": self.upstream,
-                "disputed": sorted(self.disputed),
-                "dispute_log": self.dispute_log,
-                "history": self.history,
-                "version": self.version,
-            },
-            sort_keys=True,
-            default=str,
-        )
-        return {"version": self.version, "hash": hashlib.sha256(data.encode()).hexdigest()}
+        """Strict-JSON receipt hash; malformed internal state fails
+        closed with hash None instead of default=str coercion."""
+        try:
+            if (type(self.alias) is not dict or type(self.upstream) is not dict
+                    or type(self.disputed) is not set
+                    or type(self.dispute_log) is not list
+                    or type(self.history) is not list
+                    or type(self.version) is not int):
+                return {"version": None, "hash": None}
+            def _plain_map(m):
+                out = {}
+                for k, v in dict.items(m):
+                    if type(k) is not str or (v is not None and type(v) is not str):
+                        raise ValueError("malformed registry state")
+                    out[k] = v
+                return out
+            disputed = list(self.disputed)
+            if any(type(x) is not str for x in disputed):
+                return {"version": None, "hash": None}
+            data = json.dumps(
+                {"alias": _plain_map(self.alias),
+                 "upstream": _plain_map(self.upstream),
+                 "disputed": sorted(disputed),
+                 "dispute_log": self.dispute_log,
+                 "history": self.history,
+                 "version": self.version},
+                sort_keys=True, allow_nan=False)
+            return {"version": self.version,
+                    "hash": hashlib.sha256(data.encode()).hexdigest()}
+        except BaseException:
+            return {"version": None, "hash": None}
 
     def independence(self, sources):
         # Malformed/unhashable/hostile input fails closed, never raises
@@ -186,21 +205,17 @@ class Registry:
         # other iterables (generator) consumed with cap; container
         # subclasses are malformed, not trusted views.
         try:
+            # Trust boundary: exact list/tuple only; caller iterables
+            # (generators/subclasses) are never invoked.
             if type(sources) in (list, tuple):
+                if len(sources) > 2000:
+                    return "UNKNOWN_NOT_INDEPENDENT"
                 sources = list(sources)
-            elif isinstance(sources, (str, bytes, bytearray, dict, list,
-                                      tuple, set, frozenset)):
-                return "UNKNOWN_NOT_INDEPENDENT"
             else:
-                collected = []
-                for entry in sources:
-                    collected.append(entry)
-                    if len(collected) > 10000:
-                        return "UNKNOWN_NOT_INDEPENDENT"
-                sources = collected
+                return "UNKNOWN_NOT_INDEPENDENT"
         except BaseException:
             return "UNKNOWN_NOT_INDEPENDENT"
-        if any(type(s) is not str or not str.strip(s) for s in sources):
+        if any(type(s) is not str or len(s) > 65536 or not str.strip(s) for s in sources):
             return "UNKNOWN_NOT_INDEPENDENT"
         try:
             if any(s in self.disputed for s in sources):

@@ -560,6 +560,46 @@ def test_fix3_identity_canonicalization_bounds():
                                EV(2, "B is false")])["decision"] == "CONFLICT"
 
 
+# --- Mistral finding @4fbb04f: generic claims 1 == True conflation ---
+
+def test_claims_bool_int_type_strict():
+    # 1/True and 0/False are different declared values: CONFLICT,
+    # in both orders and via dict-form claims too.
+    for a, b in ((1, True), (True, 1), (0, False), (False, 0)):
+        r = run(claims=[("A", a), ("A", b)])
+        assert r["decision"] == "CONFLICT", (a, b, r)
+    r = run(claims=[{"subject": "A", "value": 1},
+                    {"subject": "a", "value": True}])
+    assert r["decision"] == "CONFLICT", r
+    # Same type, same value: no conflict.
+    for a in (True, False, 1, 0, 1.0, "x", None):
+        r = run(claims=[("A", a), ("A", a)])
+        assert r["decision"] == "HUMAN_REVIEW", (a, r)
+
+
+def test_claims_numeric_type_strict_documented():
+    # Decided: 1 vs 1.0 conflicts. Generic claims have no Lean
+    # type, so a declared type change is a different declared
+    # value (fail-closed), same rule as 1 vs True.
+    for a, b in ((1, 1.0), (1.0, 1), (0, 0.0), (1, "1"), (True, "true")):
+        r = run(claims=[("A", a), ("A", b)])
+        assert r["decision"] == "CONFLICT", (a, b, r)
+    # Nested containers recurse type-strictly.
+    for a, b in (([1], [True]), ({"x": 1}, {"x": True}),
+                 ({1: "v"}, {True: "v"}), ((1,), (True,)),
+                 ({1}, {True}), ([1.0], [1])):
+        r = run(claims=[("A", a), ("A", b)])
+        assert r["decision"] == "CONFLICT", (a, b, r)
+    for a in ([1, True], {"x": 1}, (1, True), {1, "v"}):
+        r = run(claims=[("A", a), ("A", a)])
+        assert r["decision"] == "HUMAN_REVIEW", (a, r)
+    # Type-strict conflict beats mandatory/provenance/bound pauses
+    # and is not masked by a later malformed claim.
+    r = run(claims=[("A", 1), ("A", True), 123],
+            items=[], provenance=[], bounds=[])
+    assert r["decision"] == "CONFLICT", r
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

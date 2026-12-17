@@ -57,6 +57,50 @@ def _valid_conflict_entry(c):
     return isinstance(c, str) and bool(c.strip())
 
 
+def _strict_value_equal(a, b):
+    """Type-strict equality for generic claim values (Mistral finding
+    @4fbb04f: plain == conflates 1 with True, 0 with False, 1 with
+    1.0). Values are the same only when their types are identical
+    and they compare equal; containers recurse, so [1] != [True]
+    and {"x": 1} != {"x": True}, and dict keys are matched
+    type-strictly too ({1: v} != {True: v}). 1 vs 1.0 therefore
+    conflicts: generic claims carry no Lean type, so a declared
+    type change is a different declared value, fail-closed.
+    A hostile __eq__ may raise; the caller treats that entry as
+    malformed and it never masks other entries."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if len(a) != len(b):
+            return False
+        unmatched = list(b.items())
+        for ka, va in a.items():
+            for i, (kb, vb) in enumerate(unmatched):
+                if _strict_value_equal(ka, kb) and \
+                        _strict_value_equal(va, vb):
+                    del unmatched[i]
+                    break
+            else:
+                return False
+        return True
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(
+            _strict_value_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, (set, frozenset)):
+        if len(a) != len(b):
+            return False
+        unmatched = list(b)
+        for x in a:
+            for i, y in enumerate(unmatched):
+                if _strict_value_equal(x, y):
+                    del unmatched[i]
+                    break
+            else:
+                return False
+        return True
+    return bool(a == b)
+
+
 def _detect_conflict(claims, conflicts):
     """Return (found, malformed). Conflict detection runs on valid
     entries only: malformed claims/conflicts never mask a valid
@@ -99,7 +143,8 @@ def _detect_conflict(claims, conflicts):
                         malformed = True
                         continue
                     key = subject.strip().casefold()
-                    if key in seen and seen[key] != value:
+                    if key in seen and not _strict_value_equal(
+                            seen[key], value):
                         found.append({"subject": subject,
                                       "values": [seen[key], value]})
                     else:

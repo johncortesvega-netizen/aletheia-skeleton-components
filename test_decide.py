@@ -251,6 +251,117 @@ def test_claim_missing_value_malformed():
     assert run(claims=[{"subject": "A", "value": None}])["decision"] == "HUMAN_REVIEW"
 
 
+# --- Lean A61 conflict detectors: pos / neg / malformed / precedence ---
+
+EV = lambda s, c, **kw: dict(source=s, claim=c, time=0, **kw)
+SC = lambda subj, kind, scope="global", start=0, fin=10: dict(
+    subject=subj, kind=kind, scope=scope, start=start, fin=fin)
+BOOL = lambda pred, val: {"type": "bool", "predicate": pred, "value": val}
+REV = lambda v: {"new_rep": {"constraint": "Physical", "value": v}}
+
+
+def test_detector_evidence_conflict():
+    pos = [EV(1, "B is true"), EV(2, "B is false")]
+    assert run(evidence_items=pos)["decision"] == "CONFLICT"
+    # Precedence: beats empty mandatory + bad provenance (T_A61_1/9 shape).
+    r = run(evidence_items=pos, items=[], provenance=[], bounds=[])
+    assert r["decision"] == "CONFLICT", r
+    # Negative: same polarity; same org via source_orgs; same source.
+    assert run(evidence_items=[EV(1, "B is true"), EV(2, "B is true")])["decision"] == "HUMAN_REVIEW"
+    assert run(evidence_items=pos, source_orgs={1: 99, 2: 99})["decision"] == "HUMAN_REVIEW"
+    assert run(evidence_items=[EV(1, "B is true"), EV(1, "B is false")])["decision"] == "HUMAN_REVIEW"
+    # Multi-letter claims do not contradict (Lean A-Z only).
+    assert run(evidence_items=[EV(1, "AB is true"), EV(2, "AB is false")])["decision"] == "HUMAN_REVIEW"
+    # Malformed: junk entry alone PAUSEs, does not mask valid conflict.
+    assert run(evidence_items=[{"source": 1}])["decision"] == "PAUSE"
+    assert run(evidence_items=pos + [123])["decision"] == "CONFLICT"
+    assert run(evidence_items="junk")["decision"] == "PAUSE"
+
+
+def test_detector_structured_conflict():
+    pos = [SC("Policy", BOOL("effective", True)),
+           SC("Policy", BOOL("effective", False))]
+    assert run(structured_claims=pos)["decision"] == "CONFLICT"
+    r = run(structured_claims=pos, provenance=[{"hash": "", "method": "", "time": 0}])
+    assert r["decision"] == "CONFLICT", r  # T_A61_2 shape
+    # Numeric Gt/Lt contradiction.
+    assert run(structured_claims=[SC("Value", {"type": "gt", "value": 10}),
+                                  SC("Value", {"type": "lt", "value": 5})])["decision"] == "CONFLICT"
+    # Negative: diff scope, non-overlapping time, Gt vs Gt, compatible Gt/Lt.
+    assert run(structured_claims=[pos[0], SC("Policy", BOOL("effective", False), scope="local")])["decision"] == "HUMAN_REVIEW"
+    assert run(structured_claims=[pos[0], SC("Policy", BOOL("effective", False), start=20, fin=30)])["decision"] == "HUMAN_REVIEW"
+    assert run(structured_claims=[SC("Value", {"type": "gt", "value": 10}),
+                                  SC("Value", {"type": "gt", "value": 5})])["decision"] == "HUMAN_REVIEW"
+    assert run(structured_claims=[SC("Value", {"type": "gt", "value": 5}),
+                                  SC("Value", {"type": "lt", "value": 10})])["decision"] == "HUMAN_REVIEW"
+    # Malformed.
+    assert run(structured_claims=[SC("Policy", BOOL("effective", "yes"))])["decision"] == "PAUSE"
+    assert run(structured_claims=pos + [None])["decision"] == "CONFLICT"
+
+
+def test_detector_attestation_conflict():
+    pos = [{"kind": "Transparency", "attestor": "bob", "claim": "A is true"},
+           {"kind": "Transparency", "attestor": "carol", "claim": "A is false"}]
+    assert run(attestations=pos)["decision"] == "CONFLICT"
+    r = run(attestations=pos, provenance=[{"hash": "", "method": "", "time": 0}])
+    assert r["decision"] == "CONFLICT", r  # T_A61_7 shape
+    # Negative: same attestor, different kind, same polarity.
+    assert run(attestations=[pos[0], dict(pos[1], attestor="bob")])["decision"] == "HUMAN_REVIEW"
+    assert run(attestations=[pos[0], dict(pos[1], kind="Consent")])["decision"] == "HUMAN_REVIEW"
+    assert run(attestations=[pos[0], dict(pos[1], claim="A is true")])["decision"] == "HUMAN_REVIEW"
+    # Malformed.
+    assert run(attestations=[{"kind": "Transparency"}])["decision"] == "PAUSE"
+    assert run(attestations=pos + ["junk"])["decision"] == "CONFLICT"
+
+
+def test_detector_revision_conflicts_v1_v2():
+    for kwname in ("revisions", "revisions_v2"):
+        assert run(**{kwname: [REV(2), REV(99)]})["decision"] == "CONFLICT"
+        r = run(**{kwname: [REV(2), REV(99)]},
+                bounds=[dict(GOOD_B[0], revoked=True)])
+        assert r["decision"] == "CONFLICT", r  # T_A61_3/4/8 shape
+        # Negative: same newRep repeated, single record, empty.
+        assert run(**{kwname: [REV(2), REV(2)]})["decision"] == "HUMAN_REVIEW"
+        assert run(**{kwname: [REV(2)]})["decision"] == "HUMAN_REVIEW"
+        assert run(**{kwname: []})["decision"] == "HUMAN_REVIEW"
+        # Malformed: missing/junk new_rep, NaN value; no masking.
+        assert run(**{kwname: [{}]})["decision"] == "PAUSE"
+        assert run(**{kwname: [REV(float("nan"))]})["decision"] == "PAUSE"
+        assert run(**{kwname: [REV(2), REV(99), 123]})["decision"] == "CONFLICT"
+
+
+def test_detector_policy_effect_conflict():
+    pol = {"claimed": {"constraint": "Physical", "value": 2}}
+    eff_bad = {"rep": {"constraint": "Physical", "value": 1}}
+    eff_good = {"rep": {"constraint": "Physical", "value": 2}}
+    assert run(policy=pol, effect=eff_bad)["decision"] == "CONFLICT"
+    r = run(policy=pol, effect=eff_bad,
+            bounds=[dict(GOOD_B[0], revoked=True)])
+    assert r["decision"] == "CONFLICT", r  # T_A61_5/6 shape
+    assert run(policy=pol, effect=eff_good)["decision"] == "HUMAN_REVIEW"
+    # Malformed: one alone, junk shapes, NaN.
+    assert run(policy=pol)["decision"] == "PAUSE"
+    assert run(effect=eff_good)["decision"] == "PAUSE"
+    assert run(policy={"claimed": {"constraint": "Physical", "value": float("inf")}},
+               effect=eff_good)["decision"] == "PAUSE"
+    # Malformed policy does not mask a valid evidence conflict.
+    r = run(policy=pol, evidence_items=[EV(1, "C is true"), EV(2, "C is false")])
+    assert r["decision"] == "CONFLICT", r
+
+
+def test_detector_malformed_never_false_conflict():
+    cases = [
+        dict(evidence_items=[EV(1, "A is true"), {"source": 2, "claim": "A is false"}]),  # no time
+        dict(structured_claims=[SC("P", BOOL("x", True), start=float("nan"))]),
+        dict(attestations=[{"kind": "T", "attestor": True, "claim": "A is true"},
+                           {"kind": "T", "attestor": "b", "claim": "A is false"}]),
+        dict(revisions=[REV(2), {"new_rep": {"constraint": "", "value": 3}}]),
+        dict(source_orgs="junk"),
+    ]
+    for kw in cases:
+        r = run(**kw)
+        assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (kw, r)
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

@@ -103,6 +103,275 @@ def _detect_conflict(claims, conflicts):
     return (found or None), malformed
 
 
+# --- Lean A61 conflict detectors (detectAllConflictsA61) -------------------
+# Six sources, Lean order: revision V2, structured claims, evidence
+# (org-aware, claimsContradictGeneral A-Z), attestation, revision V1,
+# policy/effect. Inputs are caller-declared: detection over declared
+# inputs is not verified detection. Malformed entries never create a
+# conflict and never mask a valid one; malformed is reported only
+# when no conflict was found (same rule as claims/conflicts above).
+
+import re as _re
+
+_GENERAL_CLAIM = _re.compile(r"^([A-Z]) is (true|false)$")
+
+
+def _claims_contradict_general(c1, c2):
+    """Lean claimsContradictGeneral: '<A-Z> is true' vs '<same> is false',
+    exact strings only. Multi-letter / other forms do not contradict."""
+    m1, m2 = _GENERAL_CLAIM.match(c1), _GENERAL_CLAIM.match(c2)
+    return bool(m1 and m2 and m1.group(1) == m2.group(1)
+                and m1.group(2) != m2.group(2))
+
+
+def _valid_id(v):
+    """Declared identifier: non-empty string or non-negative int
+    (Lean SourceId/AttestorId/OrgId are Nat wrappers). Bool excluded."""
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, int):
+        return v >= 0
+    return isinstance(v, str) and bool(v.strip())
+
+
+def _id_key(v):
+    return ("int", v) if isinstance(v, int) else ("str", v.strip())
+
+
+def _valid_nat(v):
+    return _is_num(v) and v >= 0
+
+
+def _parse_rep(v):
+    """Representation3 / ClaimedReality: {"constraint": str, "value": Nat}
+    (also claimedConstraint/claimedValue keys, or a 2-tuple)."""
+    if isinstance(v, (list, tuple)) and len(v) == 2:
+        constraint, value = v
+    elif isinstance(v, dict):
+        constraint = v.get("constraint", v.get("claimedConstraint"))
+        value = v.get("value", v.get("claimedValue"))
+    else:
+        return None
+    if not isinstance(constraint, str) or not constraint.strip():
+        return None
+    if not _valid_nat(value):
+        return None
+    return (constraint, value)
+
+
+def _detect_revision_conflict(revisions, kind):
+    """Lean detectRevisionConflict / detectRevisionConflictV2: any pair
+    with different newRep. Same newRep repeated is no conflict."""
+    if revisions is None:
+        return [], False
+    entries = _seq(revisions)
+    if entries is None:
+        return [], True
+    reps, malformed = [], False
+    for r in entries:
+        rep = None
+        if isinstance(r, dict):
+            rep = _parse_rep(r.get("new_rep", r.get("newRep")))
+        if rep is None:
+            malformed = True
+        else:
+            reps.append(rep)
+    for i, a in enumerate(reps):
+        for b in reps[i + 1:]:
+            if a != b:
+                return [{"kind": kind, "new_reps": [a, b]}], malformed
+    return [], malformed
+
+
+def _parse_structured_claim(c):
+    if not isinstance(c, dict):
+        return None
+    subject, scope = c.get("subject"), c.get("scope")
+    start, fin = c.get("start"), c.get("fin")
+    kind = c.get("kind")
+    if not isinstance(subject, str) or not subject.strip():
+        return None
+    if not isinstance(scope, str) or not scope.strip():
+        return None
+    if not _valid_nat(start) or not _valid_nat(fin) or fin < start:
+        return None
+    if not isinstance(kind, dict):
+        return None
+    ktype = kind.get("type")
+    if ktype == "bool":
+        pred, val = kind.get("predicate"), kind.get("value")
+        if not isinstance(pred, str) or not pred.strip():
+            return None
+        if not isinstance(val, bool):
+            return None
+        parsed_kind = ("bool", pred, val)
+    elif ktype in ("gt", "lt"):
+        val = kind.get("value")
+        if not _valid_nat(val):
+            return None
+        parsed_kind = (ktype, val)
+    else:
+        return None
+    return (subject, scope, start, fin, parsed_kind)
+
+
+def _structured_contradict(a, b):
+    """Lean structuredContradictPair: same subject + same scope +
+    overlapping [start, fin] + kind contradiction. Exact string
+    equality for subject/scope/predicate, as in Lean."""
+    if a[0] != b[0] or a[1] != b[1]:
+        return False
+    if not (a[2] <= b[3] and b[2] <= a[3]):
+        return False
+    ka, kb = a[4], b[4]
+    if ka[0] == "bool" and kb[0] == "bool":
+        return ka[1] == kb[1] and ka[2] != kb[2]
+    if ka[0] == "gt" and kb[0] == "lt":
+        return ka[1] + 1 >= kb[1]
+    if ka[0] == "lt" and kb[0] == "gt":
+        return kb[1] + 1 >= ka[1]
+    return False
+
+
+def _detect_structured_conflict(structured_claims):
+    if structured_claims is None:
+        return [], False
+    entries = _seq(structured_claims)
+    if entries is None:
+        return [], True
+    parsed, malformed = [], False
+    for c in entries:
+        p = _parse_structured_claim(c)
+        if p is None:
+            malformed = True
+        else:
+            parsed.append(p)
+    for i, a in enumerate(parsed):
+        for b in parsed[i + 1:]:
+            if _structured_contradict(a, b):
+                return [{"kind": "structured", "claims": [a, b]}], malformed
+    return [], malformed
+
+
+def _detect_evidence_conflict(evidence_items, source_orgs):
+    """Lean detectEvidenceConflictGeneral: pair with orgOf(source)
+    different AND claimsContradictGeneral. Org from entry "org" or
+    source_orgs mapping; fallback org = source itself (Lean orgOf
+    with no alias entry). Same-org contradiction is NOT a conflict."""
+    if evidence_items is None and source_orgs is None:
+        return [], False
+    malformed = False
+    org_map = {}
+    if source_orgs is not None:
+        if not isinstance(source_orgs, dict):
+            malformed = True
+        else:
+            for k, v in source_orgs.items():
+                if _valid_id(k) and _valid_id(v):
+                    org_map[_id_key(k)] = _id_key(v)
+                else:
+                    malformed = True
+    if evidence_items is None:
+        return [], malformed
+    entries = _seq(evidence_items)
+    if entries is None:
+        return [], True
+    parsed = []
+    for e in entries:
+        if not isinstance(e, dict):
+            malformed = True
+            continue
+        source, claim, time = e.get("source"), e.get("claim"), e.get("time")
+        if not _valid_id(source) or not isinstance(claim, str) \
+                or not claim.strip() or not _valid_nat(time):
+            malformed = True
+            continue
+        org = e.get("org")
+        if org is not None and not _valid_id(org):
+            malformed = True
+            continue
+        org_key = _id_key(org) if org is not None else \
+            org_map.get(_id_key(source), _id_key(source))
+        parsed.append((org_key, claim))
+    for i, (org_a, claim_a) in enumerate(parsed):
+        for org_b, claim_b in parsed[i + 1:]:
+            if org_a != org_b and _claims_contradict_general(claim_a, claim_b):
+                return [{"kind": "evidence",
+                         "claims": [claim_a, claim_b]}], malformed
+    return [], malformed
+
+
+def _detect_attestation_conflict(attestations):
+    """Lean detectAttestationConflictGeneral: same kind, different
+    attestor, claimsContradictGeneral on evidence claims."""
+    if attestations is None:
+        return [], False
+    entries = _seq(attestations)
+    if entries is None:
+        return [], True
+    parsed, malformed = [], False
+    for a in entries:
+        if not isinstance(a, dict):
+            malformed = True
+            continue
+        kind, attestor = a.get("kind"), a.get("attestor")
+        claim = a.get("claim", a.get("evidence_claim"))
+        if claim is None and isinstance(a.get("evidence"), dict):
+            claim = a["evidence"].get("claim")
+        if not isinstance(kind, str) or not kind.strip() \
+                or not _valid_id(attestor) \
+                or not isinstance(claim, str) or not claim.strip():
+            malformed = True
+            continue
+        parsed.append((kind, _id_key(attestor), claim))
+    for i, (kind_a, att_a, claim_a) in enumerate(parsed):
+        for kind_b, att_b, claim_b in parsed[i + 1:]:
+            if kind_a == kind_b and att_a != att_b and \
+                    _claims_contradict_general(claim_a, claim_b):
+                return [{"kind": "attestation", "attestation_kind": kind_a,
+                         "claims": [claim_a, claim_b]}], malformed
+    return [], malformed
+
+
+def _detect_policy_effect_conflict(policy, effect):
+    """Lean detectPolicyEffectConflict: not matchesBool3(effect.rep,
+    policy.claimed) -> conflict. Both or neither; one alone malformed."""
+    if policy is None and effect is None:
+        return [], False
+    if policy is None or effect is None:
+        return [], True
+    claimed = _parse_rep(policy.get("claimed", policy)
+                         if isinstance(policy, dict) else policy)
+    rep = _parse_rep(effect.get("rep", effect)
+                     if isinstance(effect, dict) else effect)
+    if claimed is None or rep is None:
+        return [], True
+    if rep != claimed:
+        return [{"kind": "policy_effect", "claimed": claimed,
+                 "effect": rep}], False
+    return [], False
+
+
+def _detect_all_conflicts_a61(evidence_items, structured_claims,
+                              attestations, revisions, revisions_v2,
+                              policy, effect, source_orgs):
+    """All six Lean sources in A61 order. Returns (found, malformed):
+    every detector runs, so malformed input to one source never masks
+    a valid conflict from another."""
+    found, malformed = [], False
+    for result in (
+            _detect_revision_conflict(revisions_v2, "revision_v2"),
+            _detect_structured_conflict(structured_claims),
+            _detect_evidence_conflict(evidence_items, source_orgs),
+            _detect_attestation_conflict(attestations),
+            _detect_revision_conflict(revisions, "revision_v1"),
+            _detect_policy_effect_conflict(policy, effect)):
+        hits, bad = result
+        found.extend(hits)
+        malformed = malformed or bad
+    return found, malformed
+
+
 def _is_provenance_graph(v):
     """True only for a real provenance.Provenance instance. Lazy
     import: provenance imports nothing, so no cycle; if the module
@@ -215,14 +484,19 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
 
 
 def decide(items=None, claims=None, conflicts=None, provenance=None,
-           bounds=None, now=0, witness_key=None, expected_ledger=None):
+           bounds=None, now=0, witness_key=None, expected_ledger=None,
+           evidence_items=None, structured_claims=None, attestations=None,
+           revisions=None, revisions_v2=None, policy=None, effect=None,
+           source_orgs=None):
     """Unified decision, Lean A64 order. Never raises, never auto-approves.
 
     Returns {"decision": "CONFLICT"|"PAUSE"|"HUMAN_REVIEW",
              "stage": ..., "reason": ..., "evidence": ...}
 
-    1. Conflict: explicit conflicts, or same claim subject with
-       different values -> CONFLICT (beats every Pause below).
+    1. Conflict: explicit conflicts, same claim subject with
+       different values, or any of the six Lean A61 detector sources
+       (revision V2, structured, evidence, attestation, revision V1,
+       policy/effect; declared inputs) -> CONFLICT, beats every Pause.
     2. Mandatory: items, provenance and bounds must each be non-empty
        lists -> else PAUSE.
     3. Provenance full: every entry authenticated (hash+method),
@@ -237,13 +511,19 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         # entries never mask a valid conflict; they are reported
         # only when no conflict was found.
         found, malformed = _detect_conflict(claims, conflicts)
+        det_found, det_malformed = _detect_all_conflicts_a61(
+            evidence_items, structured_claims, attestations, revisions,
+            revisions_v2, policy, effect, source_orgs)
+        if det_found:
+            found = (found or []) + det_found
+        malformed = malformed or det_malformed
         if found:
             return {"decision": "CONFLICT", "stage": "conflict",
                     "reason": "contradictory claims / explicit conflict",
                     "evidence": found}
         if malformed:
             return {"decision": "PAUSE", "stage": "malformed",
-                    "reason": "malformed claims/conflicts",
+                    "reason": "malformed claims/conflicts/detector inputs",
                     "evidence": None}
         if not _is_num(now):
             return {"decision": "PAUSE", "stage": "malformed",

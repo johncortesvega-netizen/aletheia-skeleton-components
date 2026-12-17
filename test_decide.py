@@ -600,6 +600,110 @@ def test_claims_numeric_type_strict_documented():
     assert r["decision"] == "CONFLICT", r
 
 
+# --- Friend's Muse review @fa6390f: hostile generic containers ---
+
+class _BadList(list):
+    def __iter__(self):
+        raise RuntimeError("boom")
+
+
+class _PartialList(list):
+    """Yields its real entries, then raises mid-iteration."""
+    def __iter__(self):
+        yield from list.__iter__(self)
+        raise RuntimeError("boom after yield")
+
+
+def test_hostile_generic_containers_never_mask_conflict():
+    # BROKE @fa6390f, both directions: claims and conflicts are
+    # isolated; a hostile container in one preserves the other's
+    # already-found conflict.
+    r = run(conflicts=[{"kind": "policy"}],
+            claims=_BadList([("A", True)]))
+    assert r["decision"] == "CONFLICT", r
+    r = run(claims=[("A", True), ("A", False)],
+            conflicts=_BadList([{"kind": "policy"}]))
+    assert r["decision"] == "CONFLICT", r
+    # Hostile container alone: malformed PAUSE, never raises,
+    # never a false conflict.
+    for kw in (dict(claims=_BadList([("A", True), ("A", False)])),
+               dict(conflicts=_BadList([{"kind": "policy"}]))):
+        r = run(**kw)
+        assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (kw, r)
+    # Entries yielded before the container raises are preserved:
+    # a contradiction / explicit conflict among them still wins.
+    r = run(claims=_PartialList([("A", True), ("A", False)]))
+    assert r["decision"] == "CONFLICT", r
+    r = run(conflicts=_PartialList([{"kind": "policy"}]))
+    assert r["decision"] == "CONFLICT", r
+    r = run(claims=_PartialList([("A", True)]))
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    # Same partial preservation inside an A61 detector container.
+    r = run(evidence_items=_PartialList(
+        [EV(1, "B is true"), EV(2, "B is false")]))
+    assert r["decision"] == "CONFLICT", r
+    r = run(conflicts=["explicit"],
+            evidence_items=_BadList([EV(1, "B is true")]))
+    assert r["decision"] == "CONFLICT", r
+
+
+def test_registry_strict_first_match_and_empty_registry():
+    ev = [EV(1, "B is true"), EV(2, "B is false")]
+    # Malformed duplicate after a valid first mapping is ignored
+    # entirely (strict first match), no malformed taint.
+    r = run(evidence_items=ev, source_orgs={1: 99, "1": None, 2: 99})
+    assert r["decision"] == "HUMAN_REVIEW", r
+    # Valid duplicate after a malformed first mapping also ignored:
+    # first entry wins, source excluded, malformed PAUSE.
+    r = run(evidence_items=ev, source_orgs={1: None, "1": 99, 2: 99})
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    # Decided: empty registry {} = no registry supplied, entry org
+    # is the fallback again (same declared org -> no conflict,
+    # different declared orgs -> conflict).
+    same = [EV(1, "B is true", org=99), EV(2, "B is false", org=99)]
+    assert run(evidence_items=same, source_orgs={})["decision"] == "HUMAN_REVIEW"
+    diff = [EV(1, "B is true", org=1), EV(2, "B is false", org=2)]
+    assert run(evidence_items=diff, source_orgs={})["decision"] == "CONFLICT"
+    assert run(source_orgs={})["decision"] == "HUMAN_REVIEW"
+    # Hostile registry dict raising mid-items: mappings already
+    # yielded still detect; unknown sources never fallback-conflict.
+    class BadDict(dict):
+        def items(self):
+            yield (1, 10)
+            yield (2, 20)
+            raise RuntimeError("boom")
+    assert run(evidence_items=ev, source_orgs=BadDict())["decision"] == "CONFLICT"
+    class BadDictEarly(dict):
+        def items(self):
+            yield (1, 99)
+            raise RuntimeError("boom")
+    r = run(evidence_items=ev, source_orgs=BadDictEarly())
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    r = run(conflicts=["explicit"], evidence_items=ev,
+            source_orgs=BadDictEarly())
+    assert r["decision"] == "CONFLICT", r
+
+
+def test_documented_identity_and_type_boundaries():
+    # 19-digit string id is distinct from the int (<=18 digit
+    # canonicalization bound, documented): same intended source
+    # declared both ways conflicts as different orgs.
+    r = run(evidence_items=[EV("1000000000000000000", "B is true"),
+                            EV(1000000000000000000, "B is false")])
+    assert r["decision"] == "CONFLICT", r
+    # 18-digit string still canonicalizes to the int: same source.
+    r = run(evidence_items=[EV("100000000000000000", "B is true"),
+                            EV(100000000000000000, "B is false")])
+    assert r["decision"] == "HUMAN_REVIEW", r
+    # Type-strict claim values include subclasses: str subclass
+    # "x" vs plain "x" is a declared type change -> CONFLICT.
+    class S(str):
+        pass
+    assert run(claims=[("A", S("x")), ("A", "x")])["decision"] == "CONFLICT"
+    assert run(claims=[("A", S("x")), ("A", S("x"))])["decision"] == "HUMAN_REVIEW"
+
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

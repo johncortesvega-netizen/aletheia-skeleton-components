@@ -42,10 +42,29 @@ def _is_num(v):
 
 
 def _seq(v):
-    """List/tuple -> list; anything else (incl. str/dict/None) -> None."""
-    if isinstance(v, (list, tuple)):
-        return list(v)
-    return None
+    """List/tuple -> list; anything else (incl. str/dict/None) -> None.
+    A hostile list/tuple subclass whose iteration raises also -> None
+    (fail closed), never an exception out of decide()."""
+    entries, malformed = _seq_entries(v)
+    return None if malformed else entries
+
+
+def _seq_entries(v):
+    """(entries, malformed) for a list/tuple input. Iteration is
+    manual and partial-preserving: if a hostile container raises
+    mid-iteration, entries already yielded are kept and malformed
+    is True, so a conflict among the yielded entries is never
+    discarded with the container failure. Non-list/tuple ->
+    (None, True)."""
+    if not isinstance(v, (list, tuple)):
+        return None, True
+    entries = []
+    try:
+        for entry in v:
+            entries.append(entry)
+    except Exception:
+        return entries, True
+    return entries, False
 
 
 def _valid_conflict_entry(c):
@@ -65,7 +84,10 @@ def _strict_value_equal(a, b):
     and {"x": 1} != {"x": True}, and dict keys are matched
     type-strictly too ({1: v} != {True: v}). 1 vs 1.0 therefore
     conflicts: generic claims carry no Lean type, so a declared
-    type change is a different declared value, fail-closed.
+    type change is a different declared value, fail-closed. Type
+    identity is exact, subclasses included: a str subclass value
+    "x" conflicts with plain "x" (declared-type-change semantics,
+    documented, friend's Muse finding @fa6390f).
     A hostile __eq__ may raise; the caller treats that entry as
     malformed and it never masks other entries."""
     if type(a) is not type(b):
@@ -101,58 +123,83 @@ def _strict_value_equal(a, b):
     return bool(a == b)
 
 
+def _detect_explicit_conflicts(conflicts):
+    """(found, malformed) for explicit conflict entries only.
+    Isolated from generic claims: a hostile conflicts container
+    (e.g. list subclass whose __iter__ raises) is malformed and
+    can never discard a claim contradiction, and vice versa."""
+    if conflicts is None:
+        return [], False
+    entries, malformed = _seq_entries(conflicts)
+    if entries is None:
+        return [], True
+    found = []
+    for c in entries:
+        try:
+            if _valid_conflict_entry(c):
+                found.append(c)
+            else:
+                malformed = True
+        except Exception:
+            malformed = True
+    return found, malformed
+
+
+def _detect_generic_claims(claims):
+    """(found, malformed) for same-subject generic claim values.
+    Isolated from explicit conflicts (see above); per-entry
+    isolation: a hostile/broken entry is malformed and never
+    masks a contradiction among the other entries, including
+    entries yielded before a hostile container raises."""
+    if claims is None:
+        return [], False
+    entries, malformed = _seq_entries(claims)
+    if entries is None:
+        return [], True
+    found, seen = [], {}
+    for c in entries:
+        try:
+            if isinstance(c, dict):
+                if "value" not in c:
+                    malformed = True
+                    continue
+                subject, value = c.get("subject"), c.get("value")
+            elif isinstance(c, (list, tuple)) and len(c) == 2:
+                subject, value = c
+            else:
+                malformed = True
+                continue
+            if not isinstance(subject, str) or not subject.strip():
+                malformed = True
+                continue
+            key = subject.strip().casefold()
+            if key in seen and not _strict_value_equal(seen[key], value):
+                found.append({"subject": subject,
+                              "values": [seen[key], value]})
+            else:
+                seen[key] = value
+        except Exception:
+            malformed = True
+    return found, malformed
+
+
 def _detect_conflict(claims, conflicts):
-    """Return (found, malformed). Conflict detection runs on valid
-    entries only: malformed claims/conflicts never mask a valid
-    explicit conflict or a contradiction among valid claims, and
-    junk entries never create a conflict. Caller reports malformed
-    only when no conflict was found."""
+    """Return (found, malformed). Explicit conflicts and generic
+    claims are parsed in isolation and each preserves its own
+    already-found conflicts on failure: malformed input to one
+    never masks a valid conflict in the other (friend's Muse
+    BROKE @fa6390f: hostile BadList containers). Junk entries
+    never create a conflict. Caller reports malformed only when
+    no conflict was found."""
     found, malformed = [], False
-    if conflicts is not None:
-        cl = _seq(conflicts)
-        if cl is None:
-            malformed = True
-        else:
-            for c in cl:
-                try:
-                    if _valid_conflict_entry(c):
-                        found.append(c)
-                    else:
-                        malformed = True
-                except Exception:
-                    malformed = True
-    if claims is not None:
-        cl = _seq(claims)
-        if cl is None:
-            malformed = True
-        else:
-            seen = {}
-            for c in cl:
-                try:
-                    if isinstance(c, dict):
-                        if "value" not in c:
-                            malformed = True
-                            continue
-                        subject, value = c.get("subject"), c.get("value")
-                    elif isinstance(c, (list, tuple)) and len(c) == 2:
-                        subject, value = c
-                    else:
-                        malformed = True
-                        continue
-                    if not isinstance(subject, str) or not subject.strip():
-                        malformed = True
-                        continue
-                    key = subject.strip().casefold()
-                    if key in seen and not _strict_value_equal(
-                            seen[key], value):
-                        found.append({"subject": subject,
-                                      "values": [seen[key], value]})
-                    else:
-                        seen[key] = value
-                except Exception:
-                    # A hostile/broken entry (e.g. __eq__ raising)
-                    # is malformed; it never masks other entries.
-                    malformed = True
+    for fn, arg in ((_detect_explicit_conflicts, conflicts),
+                    (_detect_generic_claims, claims)):
+        try:
+            hits, bad = fn(arg)
+        except Exception:
+            hits, bad = [], True
+        found.extend(hits)
+        malformed = malformed or bad
     return (found or None), malformed
 
 
@@ -195,7 +242,11 @@ def _id_key(v):
     """Canonical declared identity, crash-proof. 1, "1", " 1 " and
     "001" are the same id (leading zeros canonicalize; documented
     over-canonicalization), but only bounded ASCII digit strings
-    (<= 18 digits) convert to int. Non-ASCII digits ("\u00b2",
+    (<= 18 digits) convert to int. Boundary, documented: a
+    19-digit string such as "1000000000000000000" is a distinct
+    declared identity from the int 1000000000000000000, so the
+    same intended source declared both ways can conflict.
+    Non-ASCII digits ("\u00b2",
     Arabic-Indic) and overlong digit strings stay distinct strings
     and never raise (int() on them would). Names canonicalize
     strip+casefold ("OrgA"/"orga"/" Bob " same; casefold also maps
@@ -237,10 +288,10 @@ def _detect_revision_conflict(revisions, kind):
     with different newRep. Same newRep repeated is no conflict."""
     if revisions is None:
         return [], False
-    entries = _seq(revisions)
+    entries, malformed = _seq_entries(revisions)
     if entries is None:
         return [], True
-    reps, malformed = [], False
+    reps = []
     for r in entries:
         try:
             rep = None
@@ -311,10 +362,10 @@ def _structured_contradict(a, b):
 def _detect_structured_conflict(structured_claims):
     if structured_claims is None:
         return [], False
-    entries = _seq(structured_claims)
+    entries, malformed = _seq_entries(structured_claims)
     if entries is None:
         return [], True
-    parsed, malformed = [], False
+    parsed = []
     for c in entries:
         try:
             p = _parse_structured_claim(c)
@@ -333,41 +384,64 @@ def _detect_structured_conflict(structured_claims):
 
 def _detect_evidence_conflict(evidence_items, source_orgs):
     """Lean detectEvidenceConflictGeneral: pair with orgOf(source)
-    different AND claimsContradictGeneral. When source_orgs is
-    supplied it is the registry (Lean alias map): first canonical
-    mapping wins, entry "org" is ignored, unmapped source falls
-    back to itself, and a source whose registry entry is malformed
-    is excluded (malformed reported, no fallback-created conflict).
+    different AND claimsContradictGeneral. When a non-empty
+    source_orgs is supplied it is the registry (Lean alias map):
+    strict first canonical mapping wins -- later duplicates are
+    ignored entirely, even malformed ones -- entry "org" is
+    ignored, unmapped source falls back to itself, and a source
+    whose first registry entry is malformed is excluded
+    (malformed reported, no fallback-created conflict).
     A non-dict source_orgs taints this detector: PAUSE malformed
-    unless a valid conflict exists elsewhere. With no registry,
-    entry "org" is the fallback, then the source itself."""
+    unless a valid conflict exists elsewhere. Decided: an empty
+    dict {} means no registry supplied (same as None), so entry
+    "org" is the fallback, then the source itself; an explicitly
+    empty alias map does not silently discard declared entry orgs."""
     if evidence_items is None and source_orgs is None:
         return [], False
     malformed = False
     org_map, bad_keys = {}, set()
+    registry_incomplete = False
     registry_supplied = source_orgs is not None
     if registry_supplied:
         if not isinstance(source_orgs, dict):
             return [], True
-        for k, v in source_orgs.items():
+        # Partial-preserving items iteration: a hostile dict whose
+        # items() raises mid-way keeps mappings already yielded.
+        items, items_malformed = [], False
+        try:
+            for item in source_orgs.items():
+                items.append(item)
+        except Exception:
+            items_malformed = True
+        if not items and not items_malformed:
+            registry_supplied = False  # {} = no registry supplied
+        malformed = malformed or items_malformed
+        registry_incomplete = items_malformed
+        for item in items:
+            key = None
             try:
-                if _valid_id(k) and _valid_id(v):
-                    key = _id_key(k)
-                    if key not in org_map and key not in bad_keys:
-                        org_map[key] = _id_key(v)  # first match wins
+                k, v = item
+                if not _valid_id(k):
+                    malformed = True
+                    continue
+                key = _id_key(k)
+                if key in org_map or key in bad_keys:
+                    continue  # strict first match: ignore duplicate
+                if _valid_id(v):
+                    org_map[key] = _id_key(v)
                 else:
                     malformed = True
-                    if _valid_id(k):
-                        key = _id_key(k)
-                        if key not in org_map:
-                            bad_keys.add(key)
+                    bad_keys.add(key)
             except Exception:
                 malformed = True
+                if key is not None and key not in org_map:
+                    bad_keys.add(key)
     if evidence_items is None:
         return [], malformed
-    entries = _seq(evidence_items)
+    entries, seq_malformed = _seq_entries(evidence_items)
     if entries is None:
         return [], True
+    malformed = malformed or seq_malformed
     parsed = []
     for e in entries:
         try:
@@ -388,6 +462,11 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
                 if skey in bad_keys:
                     malformed = True
                     continue  # malformed registry entry: no fallback
+                if registry_incomplete and skey not in org_map:
+                    # Mapping never yielded by the hostile registry:
+                    # unknown, excluded rather than fallback-conflicting.
+                    malformed = True
+                    continue
                 org_key = org_map.get(skey, skey)
             else:
                 org_key = _id_key(org) if org is not None else skey
@@ -416,10 +495,10 @@ def _detect_attestation_conflict(attestations):
     attestor, claimsContradictGeneral on evidence claims."""
     if attestations is None:
         return [], False
-    entries = _seq(attestations)
+    entries, malformed = _seq_entries(attestations)
     if entries is None:
         return [], True
-    parsed, malformed = [], False
+    parsed = []
     for a in entries:
         try:
             if not isinstance(a, dict):
@@ -455,10 +534,13 @@ def _detect_policy_effect_conflict(policy, effect):
         return [], False
     if policy is None or effect is None:
         return [], True
-    claimed = _parse_rep(policy.get("claimed", policy)
-                         if isinstance(policy, dict) else policy)
-    rep = _parse_rep(effect.get("rep", effect)
-                     if isinstance(effect, dict) else effect)
+    try:
+        claimed = _parse_rep(policy.get("claimed", policy)
+                             if isinstance(policy, dict) else policy)
+        rep = _parse_rep(effect.get("rep", effect)
+                         if isinstance(effect, dict) else effect)
+    except Exception:
+        return [], True  # hostile dict: malformed, masks nothing
     if claimed is None or rep is None:
         return [], True
     if rep != claimed:

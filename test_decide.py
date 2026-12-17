@@ -630,12 +630,16 @@ def test_hostile_generic_containers_never_mask_conflict():
     r = run(claims=[("A", True), ("A", False)],
             conflicts=_BadList([{"kind": "policy"}]))
     assert r["decision"] == "CONFLICT", r
-    # Hostile container alone: malformed PAUSE, never raises,
-    # never a false conflict.
+    # Decision change @172e190 (Mistral5 silent-empty BROKE):
+    # underlying storage is recovered, so a real conflict inside a
+    # hostile container is CONFLICT, not masked to PAUSE/delegate.
     for kw in (dict(claims=_BadList([("A", True), ("A", False)])),
                dict(conflicts=_BadList([{"kind": "policy"}]))):
         r = run(**kw)
-        assert r["decision"] == "PAUSE" and r["stage"] == "malformed", (kw, r)
+        assert r["decision"] == "CONFLICT", (kw, r)
+    # Hostile container with no conflict: malformed PAUSE.
+    r = run(claims=_BadList([("A", True)]))
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
     # Entries yielded before the container raises are preserved:
     # a contradiction / explicit conflict among them still wins.
     r = run(claims=_PartialList([("A", True), ("A", False)]))
@@ -836,6 +840,181 @@ def test_mistral_owner_key_pin_path_type():
     assert verify_owner_signature("m", "-----BEGIN SSH SIGNATURE-----x"
                                   "-----END SSH SIGNATURE-----",
                                   pin_path=123) is False
+
+
+
+# --- Mistral5 Flash Max + buddy Muse @172e190: big bundle ---
+
+class _SpoofStr(str):
+    def __eq__(self, other):
+        return True
+    def __ne__(self, other):
+        return False
+    __hash__ = str.__hash__
+
+
+class _EmptyList(list):
+    def __iter__(self):
+        return iter(())
+
+
+def test_big_silent_empty_iterators_never_erase_conflict():
+    cases = [
+        dict(conflicts=_EmptyList([{"kind": "policy"}])),
+        dict(claims=_EmptyList([("A", True), ("A", False)])),
+        dict(revisions=_EmptyList([REV(2), REV(3)])),
+        dict(revisions_v2=_EmptyList([REV(2), REV(3)])),
+        dict(structured_claims=_EmptyList(
+            [SC("P", BOOL("e", True)), SC("P", BOOL("e", False))])),
+        dict(evidence_items=_EmptyList(
+            [EV(1, "B is true"), EV(2, "B is false")])),
+        dict(attestations=_EmptyList([
+            {"kind": "Transparency", "attestor": 1, "claim": "A is true"},
+            {"kind": "Transparency", "attestor": 2, "claim": "A is false"}])),
+    ]
+    for kw in cases:
+        assert run(**kw)["decision"] == "CONFLICT", kw
+    # No conflict inside: malformed PAUSE, never delegate.
+    r = run(claims=_EmptyList([("A", True)]))
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    # Subclass mandatory containers fail closed.
+    assert run(items=_EmptyList(ITEMS))["decision"] == "PAUSE"
+
+
+def test_big_lying_registry_dict_and_structured_kind_type():
+    class LyingDict(dict):
+        def items(self):
+            return iter(())
+    ev = [EV(1, "B is true", org=99), EV(2, "B is false", org=99)]
+    # Underlying diff-org mappings recovered despite lying items().
+    r = run(evidence_items=ev, source_orgs=LyingDict({1: 10, 2: 20}))
+    assert r["decision"] == "CONFLICT", r
+    # Same-org underlying: no conflict, but subclass taint PAUSEs.
+    r = run(evidence_items=ev, source_orgs=LyingDict({1: 99, 2: 99}))
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    # Structured kind.type subclass spoof: junk type is malformed.
+    bad = [SC("P", {"type": _SpoofStr("junk"), "predicate": "e",
+                    "value": True}),
+           SC("P", {"type": _SpoofStr("junk"), "predicate": "e",
+                    "value": False})]
+    r = run(structured_claims=bad)
+    assert r["decision"] == "PAUSE" and r["stage"] == "malformed", r
+    r = run(structured_claims=bad[:1])
+    assert r["decision"] == "PAUSE", r
+
+
+def test_big_anchor_subclass_spoofs_fail_closed():
+    import time as _time
+    from anchor import verify_anchor, AnchorVerifier
+    cp = checkpoint("actual-ledger", "witness1", witness_key="k1",
+                    seq=5, nonce="n1")
+    now = int(_time.time())
+    assert verify_anchor(cp, "k1", "actual-ledger", now=now) is True
+    # Ledger subclass spoof vs expected victim ledger.
+    evil = dict(cp, ledger=_SpoofStr("actual-ledger"))
+    assert verify_anchor(evil, "k1", "victim-ledger", now=now) is False
+    assert verify_anchor(evil, "k1", "actual-ledger", now=now) is False
+    # Witness-key subclass with lying encode().
+    class EvilKey(str):
+        def encode(self, *a, **k):
+            return b"k1"
+    assert verify_anchor(cp, EvilKey("wrong"), "actual-ledger",
+                         now=now) is False
+    # Seq int subclass / nonce subclass / dict subclass extra field.
+    class SpoofInt(int):
+        def __lt__(self, other):
+            return False
+        def __ge__(self, other):
+            return True
+    assert verify_anchor(dict(cp, seq=SpoofInt(1)), "k1",
+                         "actual-ledger", min_seq=5, now=now) is False
+    class AltHashStr(str):
+        def __hash__(self):
+            return hash("other")
+    assert verify_anchor(dict(cp, nonce=AltHashStr("n1")), "k1",
+                         "actual-ledger", seen_nonces={"n1"},
+                         now=now) is False
+    class HidingDict(dict):
+        def __iter__(self):
+            return iter(k for k in dict.__iter__(self) if k != "admin")
+        def keys(self):
+            return [k for k in dict.keys(self) if k != "admin"]
+    hiding = HidingDict(cp)
+    hiding["admin"] = True
+    assert verify_anchor(hiding, "k1", "actual-ledger", now=now) is False
+    # Hostile seen_nonces iterator / KeyboardInterrupt never escapes.
+    class KISet(set):
+        def __iter__(self):
+            raise KeyboardInterrupt
+    assert verify_anchor(cp, "k1", "actual-ledger",
+                         seen_nonces=KISet(), now=now) is False
+    # End-to-end through decide(): spoofed checkpoint PAUSEs bound.
+    b = [dict(GOOD_B[0], time=0, expiry=10**12, checkpoint=evil)]
+    r = run(bounds=b, now=now, witness_key="k1",
+            expected_ledger="victim-ledger")
+    assert r["decision"] == "PAUSE" and r["stage"] == "bound", r
+    # AnchorVerifier subclass checkpoint fails, pins unchanged.
+    verifier = AnchorVerifier("k1", strict=False)
+    assert verifier.verify(hiding, "actual-ledger", now=now) is False
+    assert verifier.latest_head is None
+
+
+def test_big_provenance_registry_hostile_never_raise():
+    from registry import Registry
+    # Self-approval subclass strip/casefold spoof.
+    class LyingPerson(str):
+        def strip(self, *a):
+            return "mallory"
+        def casefold(self):
+            return "mallory"
+    g = Provenance()
+    g.add("doc", "alice", LyingPerson("alice"))
+    assert g.status("doc") == "PAUSE", g.chain("doc")
+    g2 = Provenance()
+    g2.add("doc", LyingPerson("alice"), "alice")
+    assert g2.status("doc") == "PAUSE"
+    # Registry hostile source strip / token bool.
+    r = Registry(resolver_key="secret")
+    for src in ("s1", "s2", "s3"):
+        r.map_source(src, "org" + src, upstream="root" + src)
+    class HostileStrip(str):
+        def strip(self, *a):
+            raise RuntimeError("boom")
+    assert r.independence([HostileStrip("s1"), "s2", "s3"]) == \
+        "UNKNOWN_NOT_INDEPENDENT"
+    assert r.independence(_EmptyList(["s1", "s2", "s3"])) == \
+        "UNKNOWN_NOT_INDEPENDENT"
+    r.dispute("s1")
+    class HostileBool:
+        def __bool__(self):
+            raise RuntimeError("boom")
+    result = r.resolve_dispute("s1", token=HostileBool())
+    assert result["status"] == "PAUSE", result
+    assert "s1" in r.disputed  # state unchanged
+    # Subclass org is unknown, never independent.
+    r2 = Registry()
+    r2.map_source("x", _SpoofStr("org1"), upstream="root1")
+    r2.map_source("s2", "org2", upstream="root2")
+    r2.map_source("s3", "org3", upstream="root3")
+    assert r2.independence(["x", "s2", "s3"]) == "UNKNOWN_NOT_INDEPENDENT"
+
+
+def test_big_owner_pin_bounded_and_posixpath_and_evidence():
+    from pathlib import Path
+    from owner_key import load_pinned_owner_key, PINNED_KEY_BLOB
+    # PosixPath accepted.
+    pin = Path(__file__).with_name("OWNER_PUBLIC_KEY.txt") \
+        if "__file__" in globals() else Path("OWNER_PUBLIC_KEY.txt")
+    assert load_pinned_owner_key(pin) == PINNED_KEY_BLOB
+    assert load_pinned_owner_key(str(pin)) == PINNED_KEY_BLOB
+    # Bounded read: /dev/zero fails closed fast, huge file too.
+    assert load_pinned_owner_key("/dev/zero") is None
+    # Explicit conflict evidence sanitized: hostile object not retained.
+    r = run(conflicts=[{"kind": "policy", "note": _HostileStr("x")}])
+    assert r["decision"] == "CONFLICT", r
+    note = r["evidence"][0]["note"]
+    assert type(note) is tuple and note[1] == "x", r["evidence"]
+    assert note == note  # comparison cannot raise
 
 
 if __name__ == "__main__":

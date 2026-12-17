@@ -32,6 +32,7 @@ PINNED_KEY_BLOB = (
 )
 DEFAULT_PIN_PATH = Path(__file__).with_name("OWNER_PUBLIC_KEY.txt")
 _MAX_SIGNATURE_BYTES = 16384
+_MAX_PIN_BYTES = 4096
 
 
 def _read_ssh_string(data, offset):
@@ -54,12 +55,20 @@ def load_pinned_owner_key(pin_path=None):
         path = DEFAULT_PIN_PATH
     elif type(pin_path) is str:
         path = Path(pin_path)
-    elif type(pin_path) is Path:
+    elif type(pin_path) in (Path, type(Path())):
+        # Exact concrete Path (PosixPath/WindowsPath), not subclass
+        # (Mistral5 FINDING: PosixPath was rejected).
         path = pin_path
     else:
         return None
     try:
-        text = path.read_text(encoding="ascii")
+        # Bounded read: special/huge files (/dev/zero) fail closed
+        # instead of hanging/exhausting memory (buddy Muse BROKE).
+        with open(path, "rb") as fh:
+            raw = fh.read(_MAX_PIN_BYTES + 1)
+        if len(raw) > _MAX_PIN_BYTES:
+            return None
+        text = raw.decode("ascii")
     except (OSError, UnicodeError, ValueError):
         return None
     lines = [line.strip() for line in text.splitlines() if line.strip()]

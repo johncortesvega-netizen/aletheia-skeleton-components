@@ -53,28 +53,37 @@ def _seq(v):
 
 
 def _seq_entries(v):
-    """(entries, malformed) for a list/tuple input. Iteration is
-    manual and partial-preserving: if a hostile container raises
-    mid-iteration, entries already yielded are kept and malformed
-    is True, so a conflict among the yielded entries is never
-    discarded with the container failure. Non-list/tuple ->
-    (None, True)."""
+    """(entries, malformed) for a list/tuple input.
+
+    Exact list/tuple: plain snapshot. Subclass container: malformed
+    (strict), but entries are recovered BOTH from underlying storage
+    (list.__iter__/tuple.__iter__, bypassing a lying __iter__ such as
+    a silent empty iterator -- Mistral5 BROKE @172e190) and from
+    normal partial-preserving iteration (entries yielded before a
+    hostile raise, incl. KeyboardInterrupt, are kept). Union of the
+    two: a conflict in either view is never masked; with no conflict
+    the malformed flag still PAUSEs, never delegate. Non-list/tuple
+    -> (None, True)."""
+    if type(v) in (list, tuple):
+        return list(v), False
     if not isinstance(v, (list, tuple)):
         return None, True
     entries = []
     try:
+        base_iter = list.__iter__ if isinstance(v, list) else tuple.__iter__
+        entries.extend(base_iter(v))
+    except BaseException:
+        pass
+    try:
         for entry in v:
             entries.append(entry)
     except BaseException:
-        # Decision (Mistral @cb5a9e8): a hostile iterator raising
-        # KeyboardInterrupt/SystemExit is treated as malformed
-        # input, entries already yielded preserved. Trade-off:
-        # a genuine operator interrupt arriving exactly during
-        # this narrow iteration is also swallowed into PAUSE/
-        # CONFLICT; decide()'s never-raises, conflict-first
-        # contract wins over interrupt propagation here.
-        return entries, True
-    return entries, False
+        # Hostile iterator raising KeyboardInterrupt/SystemExit is
+        # malformed input, entries already yielded preserved.
+        # Trade-off documented @cb5a9e8: genuine interrupt in this
+        # narrow window is swallowed; never-raises/conflict-first wins.
+        pass
+    return entries, True
 
 
 # --- Exact-type helpers (Mistral BROKE @cb5a9e8) ---------------------------
@@ -161,6 +170,26 @@ def _valid_conflict_entry(c):
         return False
     return True
 
+def _evidence_value(v, _depth=0):
+    """Plain evidence copy: exact scalars/containers preserved as-is;
+    subclass scalars tagged (type, plain underlying value) so no
+    caller code survives into returned evidence."""
+    if _depth > 32:
+        raise ValueError("too deep")
+    t = type(v)
+    if v is None or t in (bool, int, float, str, bytes):
+        return v
+    if t in (list, tuple):
+        return t(_evidence_value(x, _depth + 1) for x in v)
+    if t is dict:
+        return {k: _evidence_value(val, _depth + 1)
+                for k, val in v.items()}
+    if t in (set, frozenset):
+        return t(_evidence_value(x, _depth + 1) for x in v)
+    plain = _plain_value(v, _depth)
+    return plain
+
+
 def _strict_value_equal(a, b):
     """Type-strict equality for generic claim values (Mistral finding
     @4fbb04f: plain == conflates 1 with True, 0 with False, 1 with
@@ -222,7 +251,10 @@ def _detect_explicit_conflicts(conflicts):
     for c in entries:
         try:
             if _valid_conflict_entry(c):
-                found.append(c)
+                # Sanitize evidence: never retain hostile objects
+                # whose __eq__ raises on later comparison
+                # (Mistral5 FINDING @172e190).
+                found.append(_evidence_value(c))
             else:
                 malformed = True
         except BaseException:
@@ -415,6 +447,8 @@ def _parse_structured_claim(c):
     if type(kind) is not dict:
         return None
     ktype = kind.get("type")
+    if type(ktype) is not str:
+        return None  # subclass __eq__ spoof (Mistral5/buddy Muse)
     if ktype == "bool":
         pred, val = kind.get("predicate"), kind.get("value")
         if type(pred) is not str:  # empty predicate is a Lean string
@@ -508,17 +542,27 @@ def _detect_evidence_conflict(evidence_items, source_orgs):
             registry_supplied = False
             registry_broken = True
             source_orgs = None
-        # Partial-preserving items iteration: a hostile dict whose
-        # items() raises mid-way keeps mappings already yielded.
+        # Exact dict: plain items. Dict subclass: malformed/incomplete,
+        # mappings recovered from underlying storage (dict.items
+        # bypasses a lying items() hiding mappings -- Mistral5 BROKE)
+        # plus normal partial-preserving items() (yielded mappings
+        # before a hostile raise kept). Union, first match wins.
         items, items_malformed = [], False
-        if isinstance(source_orgs, dict):
+        if type(source_orgs) is dict:
+            items = list(dict.items(source_orgs))
+            if not items:
+                registry_supplied = False  # {} = no registry supplied
+        elif isinstance(source_orgs, dict):
+            items_malformed = True
+            try:
+                items.extend(dict.items(source_orgs))
+            except BaseException:
+                pass
             try:
                 for item in source_orgs.items():
                     items.append(item)
             except BaseException:
-                items_malformed = True
-            if not items and not items_malformed:
-                registry_supplied = False  # {} = no registry supplied
+                pass
         malformed = malformed or items_malformed
         registry_incomplete = items_malformed
         for item in items:

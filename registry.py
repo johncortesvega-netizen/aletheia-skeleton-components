@@ -24,21 +24,21 @@ def _canon(value):
     None (and a blank string) stays unknown -> None; unknown is not
     independent. Non-string values are returned unchanged.
     """
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value.strip().casefold() or None
-    return value
+    # Exact str only: subclass strip/casefold spoofs and non-str
+    # values are unknown (None), never independent (Mistral5).
+    if type(value) is str:
+        return str.casefold(str.strip(value)) or None
+    return None
 
 
 class Registry:
     def __init__(self, resolver_key=None):
-        if isinstance(resolver_key, str):
-            resolver_key = resolver_key.encode()
-        elif isinstance(resolver_key, bytearray):
+        if type(resolver_key) is str:
+            resolver_key = str.encode(resolver_key)
+        elif type(resolver_key) is bytearray:
             resolver_key = bytes(resolver_key)
-        elif resolver_key is not None and not isinstance(resolver_key, bytes):
-            raise TypeError("resolver_key must be bytes, str or None")
+        elif resolver_key is not None and type(resolver_key) is not bytes:
+            raise TypeError("resolver_key must be exact bytes, str or None")
         if resolver_key == b"":
             raise ValueError("resolver_key must not be empty")
         self.resolver_key = resolver_key
@@ -57,6 +57,8 @@ class Registry:
         """
         if self.resolver_key is None:
             raise ValueError("no resolver_key configured")
+        if type(source) is not str or type(by) is not str or type(why) is not str:
+            raise ValueError("source/by/why must be exact strs")
         msg = json.dumps(
             ["resolve_dispute", source, by, why],
             ensure_ascii=False, separators=(",", ":"),
@@ -68,19 +70,24 @@ class Registry:
     resolution_token = resolver_token
 
     def _authorized(self, source, by, why, provided):
-        if self.resolver_key is None:
-            return True
-        if isinstance(provided, bytes):
-            try:
-                provided = provided.decode()
-            except UnicodeDecodeError:
+        try:
+            if self.resolver_key is None:
+                return True
+            if type(provided) is bytes:
+                try:
+                    provided = bytes.decode(provided)
+                except UnicodeDecodeError:
+                    return False
+            if type(provided) is not str or not provided:
                 return False
-        if not isinstance(provided, str) or not provided:
+            return hmac.compare_digest(
+                provided, self.resolver_token(source, by=by, why=why))
+        except BaseException:
             return False
-        return hmac.compare_digest(
-            provided, self.resolver_token(source, by=by, why=why))
 
     def map_source(self, source, org, upstream=None):
+        if type(source) is not str or not str.strip(source):
+            raise ValueError("source must be a non-empty exact str")
         org = _canon(org)
         upstream = _canon(upstream)  # explicit: None clears, unknown != independent
         if source in self.alias:
@@ -96,6 +103,8 @@ class Registry:
         self.version += 1
 
     def dispute(self, source, by="unknown", why=""):
+        if type(source) is not str or type(by) is not str or type(why) is not str:
+            return False
         self.disputed.add(source)
         self.version += 1
         self.dispute_log.append({"source": source, "by": by, "why": why})
@@ -115,9 +124,26 @@ class Registry:
         {"status": "PAUSE", ...} and changes nothing: the source stays
         disputed and version/history/logs are untouched.
         """
-        if source not in self.disputed:
+        # Exact types, no hostile __bool__/__eq__/__hash__ invocation:
+        # malformed source/by/why/token PAUSEs, state unchanged
+        # (Mistral5 BROKE: hostile token __bool__ escaped).
+        provided = None
+        for candidate in (token, auth, signature, resolver_token):
+            if candidate is not None:
+                provided = candidate
+                break
+        if (type(source) is not str or type(by) is not str
+                or type(why) is not str
+                or (provided is not None
+                    and type(provided) not in (str, bytes))):
+            return {"status": "PAUSE", "reason": "malformed resolve_dispute input",
+                    "source": source if type(source) is str else None}
+        try:
+            disputed = source in self.disputed
+        except BaseException:
+            disputed = False
+        if not disputed:
             return False
-        provided = token or auth or signature or resolver_token
         if not self._authorized(source, by, why, provided):
             return {"status": "PAUSE",
                     "reason": "unauthorized resolve_dispute: valid "
@@ -130,10 +156,14 @@ class Registry:
         return True
 
     def org_of(self, source):
+        if type(source) is not str or type(self.alias) is not dict:
+            return None
         return _canon(self.alias.get(source))
 
     def root_of(self, source):
-        return _canon(self.upstream.get(source))  # None = unknown, not independent
+        if type(source) is not str or type(self.upstream) is not dict:
+            return None
+        return _canon(self.upstream.get(source))  # None = unknown
 
     def receipt(self):
         data = json.dumps(
@@ -151,36 +181,39 @@ class Registry:
         return {"version": self.version, "hash": hashlib.sha256(data.encode()).hexdigest()}
 
     def independence(self, sources):
-        # Kimi D1: malformed/unhashable input fails closed, never raises.
+        # Malformed/unhashable/hostile input fails closed, never raises
+        # (Kimi D1, Mistral5 hostile strip). Exact list/tuple snapshot;
+        # other iterables (generator) consumed with cap; container
+        # subclasses are malformed, not trusted views.
         try:
-            if isinstance(sources, (str, bytes, bytearray, dict)):
+            if type(sources) in (list, tuple):
+                sources = list(sources)
+            elif isinstance(sources, (str, bytes, bytearray, dict, list,
+                                      tuple, set, frozenset)):
                 return "UNKNOWN_NOT_INDEPENDENT"
-            sources = list(sources)
-        except Exception:
+            else:
+                collected = []
+                for entry in sources:
+                    collected.append(entry)
+                    if len(collected) > 10000:
+                        return "UNKNOWN_NOT_INDEPENDENT"
+                sources = collected
+        except BaseException:
             return "UNKNOWN_NOT_INDEPENDENT"
-        if any(not isinstance(s, str) or not s.strip() for s in sources):
+        if any(type(s) is not str or not str.strip(s) for s in sources):
             return "UNKNOWN_NOT_INDEPENDENT"
         try:
+            if any(s in self.disputed for s in sources):
+                return "PAUSE_DISPUTED"
             entries = [(self.org_of(s), self.root_of(s)) for s in sources]
-        except Exception:
+        except BaseException:
             return "UNKNOWN_NOT_INDEPENDENT"
-        if any(
-            (org is not None and not isinstance(org, str))
-            or (root is not None and not isinstance(root, str))
-            for org, root in entries
-        ):
-            return "UNKNOWN_NOT_INDEPENDENT"
-        sources = list(sources)
-        if any(s in self.disputed for s in sources):
-            return "PAUSE_DISPUTED"
-        entries = [(self.org_of(s), self.root_of(s)) for s in sources]
         orgs = {org for org, _root in entries}
         roots = {root for _org, root in entries}
         if None in orgs or None in roots:
             return "UNKNOWN_NOT_INDEPENDENT"
-        # declared_known only if a single triple is pairwise distinct in org AND root.
-        # Counting distinct orgs and distinct roots separately is not enough:
-        # three orgs and three roots can still share roots pairwise.
+        # declared_known only if a single triple is pairwise distinct
+        # in org AND root.
         declared_known = any(
             len({org for org, _root in triple}) == 3
             and len({root for _org, root in triple}) == 3

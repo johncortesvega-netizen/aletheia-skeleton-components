@@ -25,29 +25,32 @@ from datetime import datetime, timedelta, timezone
 
 
 def _key_bytes(witness_key):
-    if isinstance(witness_key, bytes):
+    # Exact types only: a str subclass whose encode() returns other
+    # bytes must not spoof the witness key (buddy Muse BROKE).
+    if type(witness_key) is bytes:
         return witness_key or None
-    if isinstance(witness_key, str) and witness_key:
-        return witness_key.encode()
+    if type(witness_key) is bytearray:
+        return bytes(witness_key) or None
+    if type(witness_key) is str and witness_key:
+        return str.encode(witness_key)
     return None
 
 
 def _is_seq(value):
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return type(value) is int and value >= 0
 
 
 def _is_nonce(value):
-    return isinstance(value, str) and bool(value)
+    return type(value) is str and bool(value)
 
 
 def _is_number(value):
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def _epoch(value):
     """Epoch seconds for a number or datetime (naive = UTC), else None."""
-    if isinstance(value, datetime):
+    if type(value) is datetime:
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
         return value.timestamp()
@@ -65,6 +68,12 @@ def checkpoint(ledger_hash, witness, witness_key=None, *, seq=0, nonce=None):
     challenge. Both are bound in the body hash. An invalid seq/nonce is
     a programmer error at signing time and raises ValueError.
     """
+    if type(ledger_hash) is not str or not ledger_hash:
+        raise ValueError("ledger_hash must be a non-empty str")
+    if type(witness) is not str or not witness:
+        raise ValueError("witness must be a non-empty str")
+    if witness_key is not None and _key_bytes(witness_key) is None:
+        raise ValueError("witness_key must be exact str/bytes")
     if not _is_seq(seq):
         raise ValueError("seq must be a non-negative int")
     if nonce is None:
@@ -103,23 +112,38 @@ def verify_anchor(cp, witness_key, expected_ledger=None, *,
     Malformed checkpoints and malformed policies return False.
     """
     try:
-        if not isinstance(cp, dict):
+        # Exact dict only: a dict subclass hiding an unsigned extra
+        # key during iteration must not verify (Mistral5 BROKE).
+        if type(cp) is not dict:
+            return False
+        if any(type(k) is not str for k in cp):
             return False
         signature = cp.get("signature")
         checkpoint_hash = cp.get("checkpoint")
-        if not isinstance(signature, str) or not signature or not signature.isascii():
+        if type(signature) is not str or not signature or not str.isascii(signature):
             return False
-        if (not isinstance(checkpoint_hash, str) or not checkpoint_hash
-                or not checkpoint_hash.isascii()):
+        if (type(checkpoint_hash) is not str or not checkpoint_hash
+                or not str.isascii(checkpoint_hash)):
             return False
         # Reject unsigned extra fields: only signed/known fields may be present.
         if set(cp) - {"ledger", "witness", "time", "seq", "nonce", "checkpoint", "signature"}:
             return False
+        # Exact field types: subclass __eq__/hash/encode spoofs of
+        # ledger/witness/time fail closed.
+        if type(cp.get("ledger")) is not str or not cp["ledger"]:
+            return False
+        if type(cp.get("witness")) is not str or not cp["witness"]:
+            return False
+        if not _is_number(cp.get("time")):
+            return False
         key = _key_bytes(witness_key)
         if key is None:
             return False
-        if expected_ledger is not None and cp.get("ledger") != expected_ledger:
-            return False
+        if expected_ledger is not None:
+            if type(expected_ledger) is not str:
+                return False
+            if not hmac.compare_digest(cp["ledger"], expected_ledger):
+                return False
         if "seq" in cp and not _is_seq(cp["seq"]):
             return False
         if "nonce" in cp and not _is_nonce(cp["nonce"]):
@@ -137,7 +161,7 @@ def verify_anchor(cp, witness_key, expected_ledger=None, *,
         if not hmac.compare_digest(digest, checkpoint_hash):
             return False
         expected_signature = hmac.new(
-            key, checkpoint_hash.encode(), hashlib.sha256
+            key, str.encode(checkpoint_hash), hashlib.sha256
         ).hexdigest()
         if not hmac.compare_digest(expected_signature, signature):
             return False
@@ -153,14 +177,18 @@ def verify_anchor(cp, witness_key, expected_ledger=None, *,
                     cp["nonce"], expected_nonce):
                 return False
         if seen_nonces is not None:
-            if isinstance(seen_nonces, (str, bytes)):
+            # Exact container of exact strs only: hostile iterator /
+            # lying nonce hash must not bypass replay or raise.
+            if type(seen_nonces) not in (set, frozenset, list, tuple):
+                return False
+            if any(type(n) is not str for n in seen_nonces):
                 return False
             if "nonce" not in cp or cp["nonce"] in set(seen_nonces):
                 return False
         if max_age is not None or now is not None:
             if max_age is not None:
-                if isinstance(max_age, timedelta):
-                    max_age = max_age.total_seconds()
+                if type(max_age) is timedelta:
+                    max_age = timedelta.total_seconds(max_age)
                 if not _is_number(max_age) or max_age < 0:
                     return False
             now_epoch = time.time() if now is None else _epoch(now)
@@ -173,7 +201,8 @@ def verify_anchor(cp, witness_key, expected_ledger=None, *,
             if max_age is not None and age > max_age:
                 return False
         return True
-    except Exception:
+    except BaseException:
+        # Never raise, incl. hostile KeyboardInterrupt (Mistral5).
         return False
 
 
@@ -231,14 +260,21 @@ class AnchorVerifier:
                  max_age=300, latest_head=None, min_seq=0, seen_nonces=None):
         if not _is_seq(min_seq):
             raise ValueError("min_seq must be a non-negative int")
-        if strict and (isinstance(max_age, bool)
-                       or not isinstance(max_age, (int, float))
+        if strict and (type(max_age) not in (int, float)
                        or not math.isfinite(max_age) or max_age <= 0):
             raise ValueError("strict mode requires a positive max_age")
+        head = latest_head if latest_head is not None else expected_ledger
+        if head is not None and type(head) is not str:
+            raise ValueError("latest_head must be exact str or None")
+        if seen_nonces is not None and type(seen_nonces) not in (
+                set, frozenset, list, tuple):
+            raise ValueError("seen_nonces must be an exact container")
+        if seen_nonces and any(type(n) is not str for n in seen_nonces):
+            raise ValueError("seen_nonces must contain exact strs")
         self.witness_key = witness_key
-        self.strict = bool(strict)
+        self.strict = strict is True
         self.max_age = max_age
-        self.latest_head = latest_head if latest_head is not None else expected_ledger
+        self.latest_head = head
         self.min_seq = min_seq
         self.seen_nonces = set(seen_nonces or ())
         self.latest_seq = None
@@ -253,19 +289,30 @@ class AnchorVerifier:
 
     def verify(self, cp, expected_ledger=None, *, now=None,
                expected_nonce=None, max_age=None):
-        if not isinstance(cp, dict):
+        try:
+            return self._verify(cp, expected_ledger, now=now,
+                                expected_nonce=expected_nonce,
+                                max_age=max_age)
+        except BaseException:
+            return False
+
+    def _verify(self, cp, expected_ledger=None, *, now=None,
+                expected_nonce=None, max_age=None):
+        if type(cp) is not dict:
+            return False
+        if expected_ledger is not None and type(expected_ledger) is not str:
             return False
         seq = cp.get("seq")
         nonce = cp.get("nonce")
         head = cp.get("ledger")
-        if isinstance(nonce, str) and nonce in self.seen_nonces:
+        if type(nonce) is str and nonce in self.seen_nonces:
             return False
         if _is_seq(seq) and seq < self.min_seq:
             return False
         if self.strict:
             if not _is_seq(seq):
                 return False
-            if not isinstance(nonce, str) or not nonce:
+            if type(nonce) is not str or not nonce:
                 return False
             effective_max_age = self.max_age if max_age is None else max_age
             if effective_max_age is None:
@@ -283,16 +330,16 @@ class AnchorVerifier:
             max_age=effective_max_age, now=now,
             min_seq=self.min_seq if (self.strict or _is_seq(seq)) else None,
             expected_nonce=expected_nonce,
-            seen_nonces=self.seen_nonces if isinstance(nonce, str) else None,
+            seen_nonces=self.seen_nonces if type(nonce) is str else None,
         )
         if not ok:
             return False
-        if isinstance(nonce, str) and nonce:
+        if type(nonce) is str and nonce:
             self.seen_nonces.add(nonce)
         if _is_seq(seq):
             self.latest_seq = seq
             self.min_seq = max(self.min_seq, seq + 1)
-        if isinstance(head, str) and head:
+        if type(head) is str and head:
             self.latest_head = head
         return True
 
@@ -313,7 +360,8 @@ class AnchorVerifier:
 
     @classmethod
     def from_state(cls, witness_key, state, **kwargs):
-        state = state or {}
+        if type(state) is not dict:
+            state = {}
         verifier = cls(
             witness_key,
             latest_head=state.get("latest_head"),
@@ -321,5 +369,6 @@ class AnchorVerifier:
             seen_nonces=state.get("seen_nonces", ()),
             **kwargs,
         )
-        verifier.latest_seq = state.get("latest_seq")
+        latest_seq = state.get("latest_seq")
+        verifier.latest_seq = latest_seq if _is_seq(latest_seq) else None
         return verifier

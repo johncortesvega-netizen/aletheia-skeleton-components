@@ -41,16 +41,28 @@ import math
 # (list.__iter__/dict.items/...), never caller __iter__/items/get/eq/
 # hash. Detectors then run only on the snapshot, so a side-effecting
 # container cannot clear/mutate another channel and mask a conflict.
-# Budgets fail closed (PAUSE malformed), never exhaust: pairwise
-# detectors are quadratic, so channel length is capped.
+# Budgets fail closed (PAUSE malformed), never exhaust, and never
+# mask a conflict (buddy Muse / Mistral @e8ef8ff: conflict past a
+# 5000-entry scan cap, or inside a >1000-element generic container,
+# returned PAUSE instead of CONFLICT).
+# - Soft budget: a channel/container over _MAX_ENTRIES is malformed
+#   (PAUSE if no conflict), but conflict detection scans ALL of it:
+#   detectors stream/group linearly (no pairwise scans) and exit
+#   early on the first conflict, so scan cost is linear in input
+#   the caller already materialized.
+# - Snapshot node budget: the plain-data snapshot copy is capped
+#   (_MAX_NODES) so a huge/shared (DAG) structure cannot exhaust
+#   memory by copying. If a conflict channel exceeds it, the
+#   snapshot is discarded and that channel is re-scanned streaming
+#   on the raw input (underlying storage only, digest hashing for
+#   generic values, grouping for detectors), so the copy budget
+#   cannot mask a conflict either.
+# - Absolute limits (documented, PAUSE malformed): nesting depth
+#   _MAX_DEPTH and scalar sizes (str/bytes/int bits) below. A
+#   conflict hidden only inside a value beyond those limits is
+#   not detected; everything else in the channel still is.
 _MAX_ENTRIES = 1000  # soft budget: over it is malformed (PAUSE)
-# Conflict-first scan bound (buddy Muse @50925dc): entries past the
-# soft budget are still scanned for a valid conflict up to this hard
-# bound, so truncation cannot mask a same-channel conflict; if no
-# conflict is found the over-budget channel PAUSEs malformed.
-# Detectors dedupe/group parsed entries, so scan work stays bounded.
-_MAX_SCAN = 5000
-_MAX_NODES = 100000
+_MAX_NODES = 100000  # snapshot copy budget per channel
 _MAX_DEPTH = 32
 _MAX_STR = 65536
 _MAX_BYTES = 65536
@@ -89,11 +101,21 @@ def _snapshot(v, _budget=None, _depth=0):
     scalars are retained by reference (detectors exact-type-check
     before any comparison, so their code never runs) except as dict
     keys / set members, where hashing them would invoke caller code:
-    those are replaced by unique plain tags and marked malformed."""
+    those are replaced by unique plain tags and marked malformed.
+    No truncation: every entry is copied until the per-channel node
+    budget (_budget=[count, exceeded]) runs out; then the copy is
+    abandoned (placeholder returned, exceeded set) and decide()
+    re-scans that conflict channel streaming on the raw input, so
+    the budget cannot mask a conflict past it."""
     if _budget is None:
-        _budget = [0]
+        _budget = [0, False]
+    if _budget[1]:
+        return None, True
     _budget[0] += 1
-    if _budget[0] > _MAX_NODES or _depth > _MAX_DEPTH:
+    if _budget[0] > _MAX_NODES:
+        _budget[1] = True
+        return None, True
+    if _depth > _MAX_DEPTH:
         return None, True
     t = type(v)
     if v is None or t is bool or t is float:
@@ -104,42 +126,44 @@ def _snapshot(v, _budget=None, _depth=0):
         return v, len(v) > _MAX_STR
     if t is bytes:
         return v, len(v) > _MAX_BYTES
-    if t in (list, tuple) or isinstance(v, (list, tuple)):
+    if isinstance(v, (list, tuple)):
         malformed = t not in (list, tuple)
+        is_list = isinstance(v, list)
         try:
-            raw = list(list.__iter__(v)) if isinstance(v, list) \
-                else list(tuple.__iter__(v))
+            n = list.__len__(v) if is_list else tuple.__len__(v)
+            raw_iter = list.__iter__(v) if is_list else tuple.__iter__(v)
         except BaseException:
             return [], True
-        if len(raw) > _MAX_ENTRIES:
-            malformed = True
-            raw = raw[:_MAX_SCAN]
+        if n > _MAX_ENTRIES:
+            malformed = True  # soft budget; still copy/scan all
         out = []
-        for entry in raw:
+        for entry in raw_iter:
             snap, bad = _snapshot(entry, _budget, _depth + 1)
+            if _budget[1]:
+                return [], True  # abandon copy; streaming re-scan
             out.append(snap)
             malformed = malformed or bad
-        return (out if isinstance(v, list) else tuple(out)), malformed
-    if t is dict or isinstance(v, dict):
+        return (out if is_list else tuple(out)), malformed
+    if isinstance(v, dict):
         malformed = t is not dict
         try:
-            raw = list(dict.items(v))
+            n = dict.__len__(v)
+            raw_iter = dict.items(v)
         except BaseException:
             return {}, True
-        if len(raw) > _MAX_ENTRIES:
+        if n > _MAX_ENTRIES:
             malformed = True
-            raw = raw[:_MAX_SCAN]
         out = {}
-        for i, (k, val) in enumerate(raw):
+        for i, (k, val) in enumerate(raw_iter):
             snap_val, bad = _snapshot(val, _budget, _depth + 1)
+            if _budget[1]:
+                return {}, True
             malformed = malformed or bad
             if type(k) in (str, int, float, bool, bytes) or k is None:
                 if type(k) is str and len(k) > _MAX_STR:
                     malformed = True
                 if type(k) is int and k.bit_length() > _MAX_INT_BITS:
                     malformed = True
-                # Exact-key collision after snapshot cannot happen for
-                # exact keys already in a dict (1/True/1.0 already one).
                 out[k] = snap_val
             elif type(k) in (tuple, frozenset) and _plain_key(k):
                 # Exact plain tuple key: hashing it invokes no caller
@@ -148,6 +172,8 @@ def _snapshot(v, _budget=None, _depth=0):
                 # could side-effect another channel (buddy Muse
                 # @50925dc) -- so it falls through to the unique tag.
                 snap_key, bad = _snapshot(k, _budget, _depth + 1)
+                if _budget[1]:
+                    return {}, True
                 malformed = malformed or bad
                 try:
                     out[snap_key] = snap_val
@@ -160,33 +186,42 @@ def _snapshot(v, _budget=None, _depth=0):
                 malformed = True
                 out["\x00snapshot-key-%d-%s" % (i, type(k).__qualname__)] = snap_val
         return out, malformed
-    if t in (set, frozenset) or isinstance(v, (set, frozenset)):
+    if isinstance(v, (set, frozenset)):
         malformed = t not in (set, frozenset)
+        is_set = isinstance(v, set)
         try:
-            raw = list(set.__iter__(v)) if isinstance(v, set) \
-                else list(frozenset.__iter__(v))
+            n = set.__len__(v) if is_set else frozenset.__len__(v)
+            raw_iter = set.__iter__(v) if is_set else frozenset.__iter__(v)
         except BaseException:
             return {"\x00snapshot_set": []}, True
-        if len(raw) > _MAX_ENTRIES:
+        if n > _MAX_ENTRIES:
             malformed = True
-            raw = raw[:_MAX_SCAN]
         elems = []
-        for entry in raw:
+        for entry in raw_iter:
             snap, bad = _snapshot(entry, _budget, _depth + 1)
+            if _budget[1]:
+                return {"\x00snapshot_set": []}, True
             elems.append(snap)
             malformed = malformed or bad
         return {"\x00snapshot_set": elems,
-                "\x00set_type": "set" if isinstance(v, set) else "frozenset"}, malformed
+                "\x00set_type": "set" if is_set else "frozenset"}, malformed
     # Subclass scalar / arbitrary object: retain reference, detectors
     # exact-type-check before use; generic-claim sanitizer tags it.
     return v, False
 
+_MAX_PLAIN_NODES = 10000  # plain-form / evidence node budget
 
-def _json_plain(v, _depth=0):
+
+def _json_plain(v, _depth=0, _state=None):
     """Strict-JSON evidence: only None/bool/int(bounded)/float(finite)/
     str/list/dict(str keys). Bytes/class/tuple/set/NaN/huge-int become
-    tagged plain forms; json.dumps(..., allow_nan=False) always works."""
-    if _depth > _MAX_DEPTH:
+    tagged plain forms; json.dumps(..., allow_nan=False) always works.
+    Node-budgeted: shared (DAG) evidence truncates instead of
+    unfolding exponentially; detection already happened."""
+    if _state is None:
+        _state = [0]
+    _state[0] += 1
+    if _depth > _MAX_DEPTH or _state[0] > _MAX_PLAIN_NODES:
         return {"__truncated__": True}
     t = type(v)
     if v is None or t is bool:
@@ -202,23 +237,23 @@ def _json_plain(v, _depth=0):
     if t is bytes:
         return {"__bytes_hex__": v[:_MAX_BYTES].hex()}
     if t in (list, tuple):
-        return [_json_plain(x, _depth + 1) for x in v[:_MAX_ENTRIES]]
+        return [_json_plain(x, _depth + 1, _state) for x in v[:_MAX_ENTRIES]]
     if t is dict:
         out = {}
         for i, (k, val) in enumerate(dict.items(v)):
             if i >= _MAX_ENTRIES:
                 break
             key = k if type(k) is str else "__key_%d_%s" % (i, type(k).__qualname__)
-            out[key[:_MAX_STR]] = _json_plain(val, _depth + 1)
+            out[key[:_MAX_STR]] = _json_plain(val, _depth + 1, _state)
         return out
     if t in (set, frozenset):
-        return [_json_plain(x, _depth + 1) for x in list(v)[:_MAX_ENTRIES]]
+        return [_json_plain(x, _depth + 1, _state) for x in list(v)[:_MAX_ENTRIES]]
     if isinstance(v, type):
         return {"__type__": _type_tag(v)}
     # Subclass scalar: plain underlying value, tagged by type name.
     try:
-        plain = _plain_value(v)
-        return _json_plain(plain, _depth + 1)
+        plain, _bad = _plain_value(v)
+        return _json_plain(plain, _depth + 1, _state)
     except BaseException:
         return {"__malformed__": _type_tag(type(v))}
 
@@ -236,36 +271,38 @@ def _seq(v):
     A hostile list/tuple subclass whose iteration raises also -> None
     (fail closed), never an exception out of decide()."""
     entries, malformed = _seq_entries(v)
-    return None if malformed else entries
+    if malformed or entries is None:
+        return None
+    try:
+        return list(entries)
+    except BaseException:
+        return None
 
 
 def _seq_entries(v):
-    """(entries, malformed) for a list/tuple input.
+    """(entry_iterator, malformed) for a list/tuple input, streaming:
+    no copy, no truncation. Over the soft budget is malformed, but
+    every entry is still yielded so conflict detection past the
+    budget cannot be masked; detectors exit early on conflict.
 
     Trust boundary: subclass containers are malformed and recovered
     from underlying storage ONLY (list.__iter__/tuple.__iter__);
     caller __iter__ is never invoked, so it cannot raise, lie
     (silent-empty), or side-effect another channel (buddy Muse /
-    Mistral BROKE @8fa1ae8). Entries beyond the budget are dropped
-    and marked malformed. Non-list/tuple -> (None, True)."""
+    Mistral BROKE @8fa1ae8). Non-list/tuple -> (None, True)."""
     if type(v) in (list, tuple):
-        entries = list(v)
-        if len(entries) > _MAX_ENTRIES:
-            # Over soft budget: malformed, but scan up to hard bound
-            # so a conflict past the cap is not masked.
-            return entries[:_MAX_SCAN], True
-        return entries, False
+        n = list.__len__(v) if type(v) is list else tuple.__len__(v)
+        it = list.__iter__(v) if type(v) is list else tuple.__iter__(v)
+        return it, n > _MAX_ENTRIES
     if not isinstance(v, (list, tuple)):
         return None, True
     try:
-        base_iter = list.__iter__ if isinstance(v, list) else tuple.__iter__
-        entries = list(base_iter(v))
+        is_list = isinstance(v, list)
+        n = list.__len__(v) if is_list else tuple.__len__(v)
+        it = list.__iter__(v) if is_list else tuple.__iter__(v)
     except BaseException:
-        return [], True
-    if len(entries) > _MAX_ENTRIES:
-        return entries[:_MAX_SCAN], True
-    return entries, True
-
+        return iter(()), True
+    return it, True
 
 # --- Exact-type helpers (Mistral BROKE @cb5a9e8) ---------------------------
 # isinstance() admits subclasses whose __eq__/__ne__/strip/casefold can
@@ -282,122 +319,267 @@ def _is_dict(v):
     return type(v) is dict
 
 
-def _plain_value(v, _depth=0):
-    """Sanitize a generic claim value to a plain, strict-JSON
-    comparable form, or raise ValueError. Exact builtin
-    scalars/containers only, except str/int/float/bool/bytes
-    subclasses, converted to plain value tagged by type NAME (no
-    class objects in receipts). Sanitization collisions (distinct
-    hostile keys/elements collapsing to one plain form) are
-    malformed, never a silent equality (Mistral BROKE @8fa1ae8).
-    Budgets: depth, string/bytes length, int bits, container size."""
-    if _depth > _MAX_DEPTH:
-        raise ValueError("too deep")
+def _scalar_plain(v):
+    """(type_tag, plain_value) for exact/subclass scalars, or None.
+    Underlying value extracted without invoking caller code
+    (str.__str__/bytes.__bytes__/int.__int__/float.__float__ bypass
+    overrides; bytes(v) would call a hostile __bytes__). Raises
+    ValueError on over-limit / non-finite scalars."""
     t = type(v)
     if v is None or t is bool:
-        return {"__type__": t.__qualname__, "value": v}
+        return t.__qualname__, v
     if t is int:
         if v.bit_length() > _MAX_INT_BITS:
             raise ValueError("int too large")
-        return {"__type__": "int", "value": v}
+        return "int", v
     if t is float:
         if not math.isfinite(v):
             raise ValueError("non-finite")
-        return {"__type__": "float", "value": v + 0.0}
+        return "float", v + 0.0
     if t is str:
         if len(v) > _MAX_STR:
             raise ValueError("str too large")
-        return {"__type__": "str", "value": v}
+        return "str", v
     if t is bytes:
         if len(v) > _MAX_BYTES:
             raise ValueError("bytes too large")
-        return {"__type__": "bytes", "value": {"__bytes_hex__": v.hex()}}
+        return "bytes", {"__bytes_hex__": v.hex()}
     if issubclass(t, str):
-        plain = bytes(v, "utf-8").decode("utf-8")
+        plain = str.__str__(v)
         if len(plain) > _MAX_STR:
             raise ValueError("str too large")
-        return {"__type__": "subclass:" + _type_tag(t), "value": plain}
-    if issubclass(t, bool):
-        return {"__type__": "subclass:" + _type_tag(t), "value": bool(v)}
-    if issubclass(t, int):
+        return "subclass:" + _type_tag(t), plain
+    if issubclass(t, int):  # bool cannot be subclassed
         plain = int.__int__(v)
         if plain.bit_length() > _MAX_INT_BITS:
             raise ValueError("int too large")
-        return {"__type__": "subclass:" + _type_tag(t), "value": plain}
+        return "subclass:" + _type_tag(t), plain
     if issubclass(t, float):
         f = float.__float__(v)
         if not math.isfinite(f):
             raise ValueError("non-finite")
-        return {"__type__": "subclass:" + _type_tag(t), "value": f + 0.0}
+        return "subclass:" + _type_tag(t), f + 0.0
     if issubclass(t, bytes):
-        plain = bytes(v)
+        plain = bytes.__bytes__(v)
         if len(plain) > _MAX_BYTES:
             raise ValueError("bytes too large")
-        return {"__type__": "subclass:" + _type_tag(t),
-                "value": {"__bytes_hex__": plain.hex()}}
-    if t in (list, tuple):
-        if len(v) > _MAX_ENTRIES:
-            raise ValueError("container too large")
-        return {"__type__": t.__qualname__,
-                "value": [_plain_value(x, _depth + 1) for x in v]}
-    if t is dict:
-        # Snapshot marker for sets (see _snapshot).
-        if set(v) == {"\x00snapshot_set", "\x00set_type"}:
-            elems = v["\x00snapshot_set"]
-            if type(elems) is not list or len(elems) > _MAX_ENTRIES:
-                raise ValueError("set too large")
-            plain_elems = [_plain_value(x, _depth + 1) for x in elems]
-            # Collision check via JSON form (plain forms are JSON).
-            import json as _json
-            forms = [_json.dumps(e, sort_keys=True) for e in plain_elems]
-            if len(set(forms)) != len(forms):
+        return "subclass:" + _type_tag(t), {"__bytes_hex__": plain.hex()}
+    return None
+
+
+def _is_set_marker(v):
+    return type(v) is dict and set(dict.keys(v)) == {
+        "\x00snapshot_set", "\x00set_type"}
+
+
+def _container_kind(v):
+    """(kind, length, entry_iterator, malformed) for exact/subclass
+    containers and snapshot set markers, else None. Iterators use
+    underlying storage only; dict yields (key, value) pairs, others
+    yield elements. Caller methods are never invoked and raw keys
+    are never hashed."""
+    t = type(v)
+    if isinstance(v, list):
+        return "list", list.__len__(v), list.__iter__(v), t is not list
+    if isinstance(v, tuple):
+        return "tuple", tuple.__len__(v), tuple.__iter__(v), t is not tuple
+    if isinstance(v, dict):
+        if _is_set_marker(v):
+            elems = dict.get(v, "\x00snapshot_set")
+            if type(elems) is not list:
+                raise ValueError("bad set marker")
+            return (dict.get(v, "\x00set_type"), list.__len__(elems),
+                    list.__iter__(elems), False)
+        return "dict", dict.__len__(v), dict.items(v), t is not dict
+    if isinstance(v, (set, frozenset)):
+        is_set = isinstance(v, set)
+        return ("set" if is_set else "frozenset",
+                set.__len__(v) if is_set else frozenset.__len__(v),
+                set.__iter__(v) if is_set else frozenset.__iter__(v),
+                t not in (set, frozenset))
+    return None
+
+
+def _plain_digest(v, _memo=None, _depth=0):
+    """(sha256_hex, malformed, height) of a generic claim value,
+    streaming: containers are hashed incrementally / by sorted
+    element digests, never materialized as plain forms, so an
+    oversized container (1001+ elements, any type) compares in
+    linear time and O(distinct containers) memory. Shared
+    substructure (DAG) is memoized by identity with its height,
+    so logically-exponential sharing stays linear. Type identity
+    is exact (subclass tag incl. object id: distinct same-qualname
+    subclasses never collapse, buddy Muse @50925dc); subclass
+    containers hash by underlying content and flag malformed.
+    Raises ValueError for non-plain values, sanitization
+    collisions (duplicate plain key/element digest in a dict/set),
+    depth/scalar absolute limits."""
+    import hashlib as _hashlib
+    if _depth > _MAX_DEPTH:
+        raise ValueError("too deep")
+    scalar = _scalar_plain(v)
+    if scalar is not None:
+        tag, plain = scalar
+        h = _hashlib.sha256()
+        h.update(b"scalar\x00" + tag.encode() + b"\x00")
+        if plain is None or type(plain) is bool:
+            h.update(repr(plain).encode())
+        elif type(plain) is int:
+            h.update(plain.to_bytes((plain.bit_length() + 8) // 8 or 1,
+                                    "little", signed=True))
+        elif type(plain) is float:
+            h.update(repr(plain).encode())
+        elif type(plain) is str:
+            h.update(plain.encode("utf-8", "surrogatepass"))
+        else:  # bytes hex dict
+            h.update(bytes.fromhex(plain["__bytes_hex__"]))
+        return h.hexdigest(), False, 0
+    cont = _container_kind(v)
+    if cont is None:
+        raise ValueError("non-plain claim value")
+    kind, n, entries, malformed = cont
+    if _memo is not None and id(v) in _memo:
+        digest, bad, height = _memo[id(v)]
+        if _depth + height > _MAX_DEPTH:
+            raise ValueError("too deep")
+        return digest, bad, height
+    malformed = malformed or n > _MAX_ENTRIES
+    h = _hashlib.sha256()
+    h.update(b"container\x00" + kind.encode() + b"\x00"
+             + str(n).encode() + b"\x00")
+    height = 1
+    if kind in ("list", "tuple"):
+        for entry in entries:
+            d, bad, ht = _plain_digest(entry, _memo, _depth + 1)
+            malformed = malformed or bad
+            height = max(height, ht + 1)
+            h.update(bytes.fromhex(d))
+    elif kind == "dict":
+        pair_digests, seen_keys = [], set()
+        for k, val in entries:
+            kd, kbad, kht = _plain_digest(k, _memo, _depth + 1)
+            if kd in seen_keys:
                 raise ValueError("sanitization collision")
-            return {"__type__": v["\x00set_type"], "value": sorted(forms)}
-        if len(v) > _MAX_ENTRIES:
-            raise ValueError("container too large")
-        pairs = []
-        seen_keys = set()
-        import json as _json
-        for k, val in dict.items(v):
-            pk = _plain_value(k, _depth + 1)
-            form = _json.dumps(pk, sort_keys=True)
-            if form in seen_keys:
-                raise ValueError("sanitization collision")
-            seen_keys.add(form)
-            pairs.append([pk, _plain_value(val, _depth + 1)])
-        pairs.sort(key=lambda pair: _json.dumps(pair[0], sort_keys=True))
-        return {"__type__": "dict", "value": pairs}
-    if t in (set, frozenset):
-        if len(v) > _MAX_ENTRIES:
-            raise ValueError("container too large")
-        plain_elems = [_plain_value(x, _depth + 1) for x in v]
-        import json as _json
-        forms = [_json.dumps(e, sort_keys=True) for e in plain_elems]
-        if len(set(forms)) != len(forms):
+            seen_keys.add(kd)
+            vd, vbad, vht = _plain_digest(val, _memo, _depth + 1)
+            malformed = malformed or kbad or vbad
+            height = max(height, kht + 1, vht + 1)
+            pair_digests.append(_hashlib.sha256(
+                bytes.fromhex(kd) + bytes.fromhex(vd)).digest())
+        for d in sorted(pair_digests):
+            h.update(d)
+    else:  # set / frozenset
+        elem_digests = []
+        for entry in entries:
+            d, bad, ht = _plain_digest(entry, _memo, _depth + 1)
+            malformed = malformed or bad
+            height = max(height, ht + 1)
+            elem_digests.append(bytes.fromhex(d))
+        if len(set(elem_digests)) != len(elem_digests):
             raise ValueError("sanitization collision")
-        return {"__type__": t.__qualname__, "value": sorted(forms)}
-    raise ValueError("non-plain claim value")
+        for d in sorted(elem_digests):
+            h.update(d)
+    digest = h.hexdigest()
+    if _memo is not None:
+        _memo[id(v)] = (digest, malformed, height)
+    return digest, malformed, height
 
 
-def _valid_conflict_entry(c):
+def _plain_value(v, _depth=0, _memo=None, _state=None):
+    """(plain_form, malformed): sanitize a generic claim value to a
+    plain, strict-JSON comparable form, or raise ValueError.
+    Containers over the soft budget are represented by their
+    streaming digest ({"__digest__": ...}) instead of being
+    rejected, so oversized values still compare for conflict
+    (buddy Muse / Mistral @e8ef8ff) while evidence stays bounded.
+    Exact builtin scalars/containers only, except scalar/container
+    subclasses, converted by underlying content tagged by type
+    identity (no class objects in receipts); subclass containers
+    and over-budget containers flag malformed. Sanitization
+    collisions are malformed, never a silent equality."""
+    if _depth > _MAX_DEPTH:
+        raise ValueError("too deep")
+    if _state is None:
+        _state = [0]
+    _state[0] += 1
+    scalar = _scalar_plain(v)
+    if scalar is not None:
+        tag, plain = scalar
+        return {"__type__": tag, "value": plain}, False
+    cont = _container_kind(v)
+    if cont is None:
+        raise ValueError("non-plain claim value")
+    kind, n, entries, malformed = cont
+    if n > _MAX_ENTRIES or _state[0] > _MAX_PLAIN_NODES:
+        # Oversized container, or plain-form node budget spent
+        # (e.g. shared DAG unfolding): compare by streaming digest
+        # instead of materializing the plain form. Over the soft
+        # container budget is malformed; digest representation of
+        # a within-budget value is not.
+        digest, bad, _ht = _plain_digest(v, _memo, _depth)
+        return ({"__type__": kind, "__digest__": digest, "__len__": n},
+                (n > _MAX_ENTRIES) or bad)
+    if kind in ("list", "tuple"):
+        values = []
+        for entry in entries:
+            form, bad = _plain_value(entry, _depth + 1, _memo, _state)
+            values.append(form)
+            malformed = malformed or bad
+        return {"__type__": kind, "value": values}, malformed
+    if kind == "dict":
+        pairs, seen_keys = [], set()
+        for k, val in entries:
+            kd, kbad, _ht = _plain_digest(k, _memo, _depth + 1)
+            if kd in seen_keys:
+                raise ValueError("sanitization collision")
+            seen_keys.add(kd)
+            pk, pbad = _plain_value(k, _depth + 1, _memo, _state)
+            pv, vbad = _plain_value(val, _depth + 1, _memo, _state)
+            malformed = malformed or kbad or pbad or vbad
+            pairs.append((kd, [pk, pv]))
+        pairs.sort(key=lambda pair: pair[0])
+        return ({"__type__": "dict",
+                 "value": [pair for _kd, pair in pairs]}, malformed)
+    # set / frozenset: value is sorted element digests (plain,
+    # bounded, order-independent); duplicate digest = collision.
+    elem_digests = []
+    for entry in entries:
+        d, bad, _ht = _plain_digest(entry, _memo, _depth + 1)
+        malformed = malformed or bad
+        elem_digests.append(d)
+    if len(set(elem_digests)) != len(elem_digests):
+        raise ValueError("sanitization collision")
+    return {"__type__": kind, "value": sorted(elem_digests)}, malformed
+
+def _dict_get(v, key, default=None):
+    """dict.get via underlying storage: works for exact dicts and
+    dict subclasses without invoking an overridden get()."""
+    if isinstance(v, dict):
+        return dict.get(v, key, default)
+    return default
+
+
+def _valid_conflict_entry(c, _memo=None):
     """Explicit conflict entries must carry content: a non-empty exact
-    str, or a non-empty exact dict with exact non-empty str keys and
+    str, or a non-empty dict (subclass recovered from underlying
+    storage, flagged by caller) with exact non-empty str keys and
     plain values. Junk fields do not create a conflict: a dict whose
     "kind" is present must name a non-empty kind, and "valid": False
     is not a conflict (Mistral: {"kind": "", "valid": False})."""
     if type(c) is str:
         return bool(c.strip())
-    if type(c) is not dict or not c:
+    if not isinstance(c, dict) or dict.__len__(c) == 0:
         return False
     try:
-        for k, v in c.items():
+        for k, v in dict.items(c):
             if type(k) is not str or not k.strip():
                 return False
-            _plain_value(v)
-        if "kind" in c and (type(c["kind"]) is not str
-                            or not c["kind"].strip()):
+            _plain_value(v, _memo=_memo)
+        kind = dict.get(c, "kind", None)
+        if "kind" in dict.keys(c) and (type(kind) is not str
+                                       or not kind.strip()):
             return False
-        if c.get("valid") is False:
+        if dict.get(c, "valid") is False:
             return False
     except BaseException:
         return False
@@ -408,99 +590,67 @@ def _evidence_value(v, _depth=0):
     return _json_plain(v, _depth)
 
 
-def _strict_value_equal(a, b):
-    """Type-strict equality for generic claim values (Mistral finding
-    @4fbb04f: plain == conflates 1 with True, 0 with False, 1 with
-    1.0). Values are the same only when their types are identical
-    and they compare equal; containers recurse, so [1] != [True]
-    and {"x": 1} != {"x": True}, and dict keys are matched
-    type-strictly too ({1: v} != {True: v}). 1 vs 1.0 therefore
-    conflicts: generic claims carry no Lean type, so a declared
-    type change is a different declared value, fail-closed. Type
-    identity is exact, subclasses included: a str subclass value
-    "x" conflicts with plain "x" (declared-type-change semantics,
-    documented, friend's Muse finding @fa6390f).
-    A hostile __eq__ may raise; the caller treats that entry as
-    malformed and it never masks other entries."""
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, dict):
-        if len(a) != len(b):
-            return False
-        unmatched = list(b.items())
-        for ka, va in a.items():
-            for i, (kb, vb) in enumerate(unmatched):
-                if _strict_value_equal(ka, kb) and \
-                        _strict_value_equal(va, vb):
-                    del unmatched[i]
-                    break
-            else:
-                return False
-        return True
-    if isinstance(a, (list, tuple)):
-        return len(a) == len(b) and all(
-            _strict_value_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, (set, frozenset)):
-        if len(a) != len(b):
-            return False
-        unmatched = list(b)
-        for x in a:
-            for i, y in enumerate(unmatched):
-                if _strict_value_equal(x, y):
-                    del unmatched[i]
-                    break
-            else:
-                return False
-        return True
-    return bool(a == b)
-
-
 def _detect_explicit_conflicts(conflicts):
     """(found, malformed) for explicit conflict entries only.
     Isolated from generic claims: a hostile conflicts container
     (e.g. list subclass whose __iter__ raises) is malformed and
-    can never discard a claim contradiction, and vice versa."""
+    can never discard a claim contradiction, and vice versa.
+    Streams all entries (no budget truncation) and exits on the
+    first valid conflict."""
     if conflicts is None:
         return [], False
     entries, malformed = _seq_entries(conflicts)
     if entries is None:
         return [], True
-    found = []
+    memo = {}
     for c in entries:
         try:
-            if _valid_conflict_entry(c):
+            if isinstance(c, dict) and type(c) is not dict:
+                malformed = True
+            if _valid_conflict_entry(c, memo):
                 # Sanitize evidence: never retain hostile objects
                 # whose __eq__ raises on later comparison
                 # (Mistral5 FINDING @172e190).
-                found.append(_evidence_value(c))
-            else:
-                malformed = True
+                return [_evidence_value(c)], malformed
+            malformed = True
         except BaseException:
             malformed = True
-    return found, malformed
+    return [], malformed
 
 
 def _detect_generic_claims(claims):
     """(found, malformed) for same-subject generic claim values.
     Isolated from explicit conflicts (see above); per-entry
     isolation: a hostile/broken entry is malformed and never
-    masks a contradiction among the other entries, including
-    entries yielded before a hostile container raises."""
+    masks a contradiction among the other entries. Streams all
+    entries (no budget truncation; oversized values compare by
+    digest) and exits on the first contradiction."""
     if claims is None:
         return [], False
     entries, malformed = _seq_entries(claims)
     if entries is None:
         return [], True
-    found, seen = [], {}
+    seen, memo = {}, {}
     for c in entries:
         try:
-            if type(c) is dict:
-                if "value" not in c:
+            if isinstance(c, dict):
+                if type(c) is not dict:
+                    malformed = True
+                if "value" not in dict.keys(c):
                     malformed = True
                     continue
-                subject, value = c.get("subject"), c.get("value")
-            elif type(c) in (list, tuple) and len(c) == 2:
-                subject, value = c
+                subject = dict.get(c, "subject")
+                value = dict.get(c, "value")
+            elif isinstance(c, (list, tuple)):
+                if type(c) not in (list, tuple):
+                    malformed = True
+                is_list = isinstance(c, list)
+                n = list.__len__(c) if is_list else tuple.__len__(c)
+                if n != 2:
+                    malformed = True
+                    continue
+                get = list.__getitem__ if is_list else tuple.__getitem__
+                subject, value = get(c, 0), get(c, 1)
             else:
                 malformed = True
                 continue
@@ -509,17 +659,16 @@ def _detect_generic_claims(claims):
                 continue
             # Sanitize before storing: hostile values are malformed
             # and never retained in seen (Mistral masking BROKE).
-            plain = _plain_value(value)
+            plain, bad = _plain_value(value, _memo=memo)
+            malformed = malformed or bad
             key = subject.strip().casefold()
             if key in seen and seen[key] != plain:
-                found.append({"subject": subject,
-                              "values": [seen[key], plain]})
-            else:
-                seen[key] = plain
+                return [{"subject": subject,
+                         "values": [seen[key], plain]}], malformed
+            seen.setdefault(key, plain)
         except BaseException:
             malformed = True
-    return found, malformed
-
+    return [], malformed
 
 def _detect_conflict(claims, conflicts):
     """Return (found, malformed). Explicit conflicts and generic
@@ -604,12 +753,19 @@ def _valid_nat(v):
 
 def _parse_rep(v):
     """Representation3 / ClaimedReality: {"constraint": str, "value": Nat}
-    (also claimedConstraint/claimedValue keys, or a 2-tuple)."""
-    if type(v) in (list, tuple) and len(v) == 2:
-        constraint, value = v
-    elif type(v) is dict:
-        constraint = v.get("constraint", v.get("claimedConstraint"))
-        value = v.get("value", v.get("claimedValue"))
+    (also claimedConstraint/claimedValue keys, or a 2-tuple).
+    Subclass containers read via underlying storage."""
+    if isinstance(v, (list, tuple)):
+        is_list = isinstance(v, list)
+        n = list.__len__(v) if is_list else tuple.__len__(v)
+        if n != 2:
+            return None
+        get = list.__getitem__ if is_list else tuple.__getitem__
+        constraint, value = get(v, 0), get(v, 1)
+    elif isinstance(v, dict):
+        constraint = dict.get(v, "constraint",
+                              dict.get(v, "claimedConstraint"))
+        value = dict.get(v, "value", dict.get(v, "claimedValue"))
     else:
         return None
     if type(constraint) is not str:
@@ -618,72 +774,66 @@ def _parse_rep(v):
         return None
     return (constraint, value)
 
-
 def _detect_revision_conflict(revisions, kind):
     """Lean detectRevisionConflict / detectRevisionConflictV2: any pair
-    with different newRep. Same newRep repeated is no conflict."""
+    with different newRep. Linear streaming: the first rep is the
+    reference, any different rep conflicts (early exit); same
+    newRep repeated is no conflict."""
     if revisions is None:
         return [], False
     entries, malformed = _seq_entries(revisions)
     if entries is None:
         return [], True
-    reps = []
+    first = None
     for r in entries:
         try:
             rep = None
-            if type(r) is dict:
-                rep = _parse_rep(r.get("new_rep", r.get("newRep")))
+            if isinstance(r, dict):
+                if type(r) is not dict:
+                    malformed = True
+                rep = _parse_rep(dict.get(r, "new_rep",
+                                          dict.get(r, "newRep")))
         except BaseException:
             rep = None
         if rep is None:
             malformed = True
-        else:
-            reps.append(rep)
-    reps = list(dict.fromkeys(reps))  # dedupe: scan-budget safe
-    for i, a in enumerate(reps):
-        for b in reps[i + 1:]:
-            try:
-                differ = a != b
-            except BaseException:
-                malformed = True
-                continue
-            if differ:
-                return [{"kind": kind, "new_reps": [a, b]}], malformed
+        elif first is None:
+            first = rep
+        elif rep != first:
+            return [{"kind": kind, "new_reps": [first, rep]}], malformed
     return [], malformed
 
-
 def _parse_structured_claim(c):
-    if type(c) is not dict:
+    if not isinstance(c, dict):
         return None
-    subject, scope = c.get("subject"), c.get("scope")
-    start, fin = c.get("start"), c.get("fin")
-    kind = c.get("kind")
+    subject, scope = dict.get(c, "subject"), dict.get(c, "scope")
+    start, fin = dict.get(c, "start"), dict.get(c, "fin")
+    kind = dict.get(c, "kind")
     # Empty subject/scope are valid Lean strings; exact equality decides.
     if type(subject) is not str or type(scope) is not str:
         return None
     if not _valid_nat(start) or not _valid_nat(fin):  # inverted interval allowed: Lean overlap a.start<=b.fin && b.start<=a.fin decides
         return None
-    if type(kind) is not dict:
+    if not isinstance(kind, dict):
         return None
-    ktype = kind.get("type")
+    ktype = dict.get(kind, "type")
     if type(ktype) is not str:
         return None  # subclass __eq__ spoof (Mistral5/buddy Muse)
     if ktype == "bool":
-        pred, val = kind.get("predicate"), kind.get("value")
+        pred, val = dict.get(kind, "predicate"), dict.get(kind, "value")
         if type(pred) is not str:  # empty predicate is a Lean string
             return None
         if type(val) is not bool:
             return None
         parsed_kind = ("bool", pred, val)
     elif ktype in ("gt", "lt"):
-        val = kind.get("value")
+        val = dict.get(kind, "value")
         if not _valid_nat(val):
             return None
         parsed_kind = (ktype, val)
     else:
         return None
     return (subject, scope, start, fin, parsed_kind)
-
 
 def _structured_contradict(a, b):
     """Lean structuredContradictPair: same subject + same scope +
@@ -703,34 +853,120 @@ def _structured_contradict(a, b):
     return False
 
 
+def _structured_group_conflict(parsed):
+    """First contradicting pair in parsed structured claims, or
+    None. Grouping instead of pairwise (buddy Muse @e8ef8ff:
+    5000 unique claims took ~0.94s quadratic): bool claims group
+    by (subject, scope, predicate) and opposite values are matched
+    by sorted starts + prefix-max fin (bisect); gt/lt claims group
+    by (subject, scope) and are matched offline by start order
+    with a Fenwick tree over fin storing max gt value. Total
+    O(n log n); semantics identical to _structured_contradict
+    (same subject/scope, interval overlap a.start<=b.fin and
+    b.start<=a.fin, kind contradiction), inverted intervals
+    included."""
+    import bisect as _bisect
+    bool_groups, bound_groups = {}, {}
+    for claim in parsed:
+        subject, scope, start, fin, kind = claim
+        if kind[0] == "bool":
+            slot = bool_groups.setdefault(
+                (subject, scope, kind[1]), ([], []))
+            slot[0 if kind[2] else 1].append(claim)
+        else:
+            bound_groups.setdefault((subject, scope), []).append(claim)
+    for trues, falses in bool_groups.values():
+        if not trues or not falses:
+            continue
+        trues.sort(key=lambda c: c[2])
+        starts = [c[2] for c in trues]
+        # prefix max of fin (with argmax) over trues by start
+        pref_fin, pref_claim, best = [], [], None
+        for c in trues:
+            if best is None or c[3] > best[3]:
+                best = c
+            pref_fin.append(best[3])
+            pref_claim.append(best)
+        for f in falses:
+            # trues with start <= f.fin; overlap iff max fin >= f.start
+            i = _bisect.bisect_right(starts, f[3]) - 1
+            if i >= 0 and pref_fin[i] >= f[2]:
+                return [pref_claim[i], f]
+    for claims in bound_groups.values():
+        gts = [c for c in claims if c[4][0] == "gt"]
+        lts = [c for c in claims if c[4][0] == "lt"]
+        if not gts or not lts:
+            continue
+        # Fenwick tree for suffix-max over gt fin: reversed index,
+        # query prefix = fins >= lt.start. Stores (gt_value, claim).
+        fins = sorted({c[3] for c in gts})
+        fin_index = {fin: i for i, fin in enumerate(fins)}
+        size = len(fins)
+        tree = [None] * (size + 1)
+
+        def _update(fin, item):
+            i = size - fin_index[fin]  # reversed, 1-based
+            while i <= size:
+                if tree[i] is None or item[0] > tree[i][0]:
+                    tree[i] = item
+                i += i & -i
+
+        def _query(min_fin):
+            # max gt value among added gts with fin >= min_fin
+            i = size - _bisect.bisect_left(fins, min_fin)
+            best = None
+            while i > 0:
+                if tree[i] is not None and \
+                        (best is None or tree[i][0] > best[0]):
+                    best = tree[i]
+                i -= i & -i
+            return best
+
+        gts.sort(key=lambda c: c[2])
+        gi = 0
+        for lt in sorted(lts, key=lambda c: c[3]):
+            while gi < len(gts) and gts[gi][2] <= lt[3]:
+                _update(gts[gi][3], (gts[gi][4][1], gts[gi]))
+                gi += 1
+            best = _query(lt[2])
+            if best is not None and best[0] + 1 >= lt[4][1]:
+                return [best[1], lt]
+    return None
+
+
 def _detect_structured_conflict(structured_claims):
+    """Stream-parse all entries (no budget truncation), grouping
+    check at doubling sizes so a conflict early in a huge channel
+    exits early; total work O(n log n)."""
     if structured_claims is None:
         return [], False
     entries, malformed = _seq_entries(structured_claims)
     if entries is None:
         return [], True
-    parsed = []
+    parsed, seen, next_check = [], set(), 1024
     for c in entries:
         try:
+            if isinstance(c, dict) and type(c) is not dict:
+                malformed = True
             p = _parse_structured_claim(c)
         except BaseException:
             p = None
         if p is None:
             malformed = True
-        else:
-            parsed.append(p)
-    parsed = list(dict.fromkeys(parsed))
-    for i, a in enumerate(parsed):
-        for b in parsed[i + 1:]:
-            try:
-                hit = _structured_contradict(a, b)
-            except BaseException:
-                malformed = True
-                continue
+            continue
+        if p in seen:
+            continue
+        seen.add(p)
+        parsed.append(p)
+        if len(parsed) >= next_check:
+            hit = _structured_group_conflict(parsed)
             if hit:
-                return [{"kind": "structured", "claims": [a, b]}], malformed
+                return [{"kind": "structured", "claims": hit}], malformed
+            next_check *= 2
+    hit = _structured_group_conflict(parsed)
+    if hit:
+        return [{"kind": "structured", "claims": hit}], malformed
     return [], malformed
-
 
 def _detect_evidence_conflict(evidence_items, source_orgs, registry_malformed=False):
     """Lean detectEvidenceConflictGeneral: pair with orgOf(source)
@@ -748,7 +984,11 @@ def _detect_evidence_conflict(evidence_items, source_orgs, registry_malformed=Fa
     masked an entry-org conflict). Decided: an empty
     dict {} means no registry supplied (same as None), so entry
     "org" is the fallback, then the source itself; an explicitly
-    empty alias map does not silently discard declared entry orgs."""
+    empty alias map does not silently discard declared entry orgs.
+    Streaming: registry scanned once into a map, evidence entries
+    grouped incrementally per claim letter with early exit; no
+    budget truncation, so a conflict past any entry count is
+    found in linear time."""
     if evidence_items is None and source_orgs is None:
         return [], False
     malformed = registry_malformed is True
@@ -762,29 +1002,21 @@ def _detect_evidence_conflict(evidence_items, source_orgs, registry_malformed=Fa
             registry_supplied = False
             registry_broken = True
             source_orgs = None
-        # Exact dict: plain items. Dict subclass: malformed/incomplete,
-        # mappings recovered from underlying storage (dict.items
-        # bypasses a lying items() hiding mappings -- Mistral5 BROKE)
-        # plus normal partial-preserving items() (yielded mappings
-        # before a hostile raise kept). Union, first match wins.
-        items, items_malformed = [], False
-        if type(source_orgs) is dict:
-            items = list(dict.items(source_orgs))
-            if not items:
+        items_iter, items_malformed = iter(()), False
+        if isinstance(source_orgs, dict):
+            if dict.__len__(source_orgs) == 0:
                 registry_supplied = False  # {} = no registry supplied
-        elif isinstance(source_orgs, dict):
-            items_malformed = True
-            try:
-                items.extend(dict.items(source_orgs))
-            except BaseException:
-                pass
-            # Caller items() is never invoked (trust boundary).
+            else:
+                # Underlying storage only: a lying items() hiding
+                # mappings is bypassed (Mistral5 BROKE); caller
+                # items() is never invoked (trust boundary).
+                items_iter = dict.items(source_orgs)
+                items_malformed = type(source_orgs) is not dict
         malformed = malformed or items_malformed
         registry_incomplete = items_malformed
-        for item in items:
+        for k, v in items_iter:
             key = None
             try:
-                k, v = item
                 if not _valid_id(k):
                     malformed = True
                     continue
@@ -806,69 +1038,92 @@ def _detect_evidence_conflict(evidence_items, source_orgs, registry_malformed=Fa
     if entries is None:
         return [], True
     malformed = malformed or seq_malformed
-    parsed = []
-    for e in entries:
+    # Per letter: org/entry-org sets per truth value. A true/false
+    # pair conflicts iff orgs differ (registry view) or, when
+    # malformed, declared entry orgs differ (union view). The
+    # union view is rechecked when malformed first becomes true,
+    # since a later junk entry can enable it for earlier pairs.
+    by_letter = {}
+
+    def _slot_conflict(slot):
+        def _differs(vals_a, vals_b):
+            return bool(vals_a and vals_b
+                        and not (len(vals_a) == 1 and vals_a == vals_b))
+        return _differs(slot["true_org"], slot["false_org"]) or \
+            (malformed and _differs(slot["true_entry"],
+                                    slot["false_entry"]))
+
+    def _process(e):
+        """One evidence entry; returns conflict evidence or None.
+        nonlocal malformed: a junk entry can enable the union
+        entry-org view for earlier pairs, rechecked by caller."""
+        nonlocal malformed
         try:
+            if not isinstance(e, dict):
+                malformed = True
+                return None
             if type(e) is not dict:
                 malformed = True
-                continue
-            source, claim, time = e.get("source"), e.get("claim"), e.get("time")
+            source = dict.get(e, "source")
+            claim, time = dict.get(e, "claim"), dict.get(e, "time")
             if not _valid_id(source) or type(claim) is not str \
                     or not claim.strip() or not _valid_nat(time):
                 malformed = True
-                continue
-            org = e.get("org")
+                return None
+            org = dict.get(e, "org")
             if org is not None and not _valid_id(org):
                 malformed = True
-                continue
+                return None
             skey = _id_key(source)
             if registry_supplied and skey in org_map:
                 org_key = org_map[skey]
             elif registry_supplied and (skey in bad_keys
                                         or registry_incomplete):
-                # Malformed / never-yielded registry mapping must not
-                # mask a declared entry-org conflict; fall back to
-                # explicit entry org only, invent nothing.
                 malformed = True
                 if org is None:
-                    continue
+                    return None
                 org_key = _id_key(org)
             elif registry_broken:
                 if org is None:
-                    continue
+                    return None
                 org_key = _id_key(org)
             elif registry_supplied:
                 org_key = skey  # unmapped: falls back to itself
             else:
                 org_key = _id_key(org) if org is not None else skey
             entry_key = _id_key(org) if org is not None else None
-            parsed.append((org_key, claim, entry_key))
+            m = _GENERAL_CLAIM.fullmatch(claim)
+            if not m:
+                return None
+            slot = by_letter.setdefault(m.group(1), {
+                "true_org": set(), "false_org": set(),
+                "true_entry": set(), "false_entry": set(),
+                "true_claim": None, "false_claim": None})
+            side = m.group(2)
+            slot[side + "_org"].add(org_key)
+            if entry_key is not None:
+                slot[side + "_entry"].add(entry_key)
+            if slot[side + "_claim"] is None:
+                slot[side + "_claim"] = claim
+            if _slot_conflict(slot):
+                return [{"kind": "evidence",
+                         "claims": [slot["true_claim"],
+                                    slot["false_claim"]]}]
         except BaseException:
             malformed = True
-    parsed = list(dict.fromkeys(parsed))
-    # Linear grouped scan (scan-budget safe): per claim letter, a
-    # true/false pair hits iff orgs differ (registry view) or, when
-    # malformed, declared entry orgs differ (union view).
-    by_letter = {}
-    for org_key, claim, entry_key in parsed:
-        m = _GENERAL_CLAIM.fullmatch(claim)
-        if not m:
-            continue
-        slot = by_letter.setdefault(m.group(1), {"true": [], "false": []})
-        slot[m.group(2)].append((org_key, entry_key, claim))
-    for slot in by_letter.values():
-        trues, falses = slot["true"], slot["false"]
-        if not trues or not falses:
-            continue
-        def _differs(pairs_a, pairs_b, idx):
-            vals_a = {x[idx] for x in pairs_a if x[idx] is not None}
-            vals_b = {x[idx] for x in pairs_b if x[idx] is not None}
-            return bool(vals_a and vals_b
-                        and not (len(vals_a) == 1 and vals_a == vals_b))
-        if _differs(trues, falses, 0) or \
-                (malformed and _differs(trues, falses, 1)):
-            return [{"kind": "evidence",
-                     "claims": [trues[0][2], falses[0][2]]}], malformed
+        return None
+
+    for e in entries:
+        was_malformed = malformed
+        hit = _process(e)
+        if hit:
+            return hit, malformed
+        if malformed and not was_malformed:
+            for slot in by_letter.values():
+                if _slot_conflict(slot):
+                    return [{"kind": "evidence",
+                             "claims": [slot["true_claim"],
+                                        slot["false_claim"]]}], malformed
     return [], malformed
 
 # Lean SafeguardKind (Attestation namespace, 11 values). Note the
@@ -882,22 +1137,26 @@ _SAFEGUARD_KINDS = frozenset({
 
 def _detect_attestation_conflict(attestations):
     """Lean detectAttestationConflictGeneral: same kind, different
-    attestor, claimsContradictGeneral on evidence claims."""
+    attestor, claimsContradictGeneral on evidence claims.
+    Streaming grouped by (kind, letter) with early exit; no
+    budget truncation."""
     if attestations is None:
         return [], False
     entries, malformed = _seq_entries(attestations)
     if entries is None:
         return [], True
-    parsed = []
+    by_key = {}
     for a in entries:
         try:
-            if type(a) is not dict:
+            if not isinstance(a, dict):
                 malformed = True
                 continue
-            kind, attestor = a.get("kind"), a.get("attestor")
-            claim = a.get("claim", a.get("evidence_claim"))
-            if claim is None and type(a.get("evidence")) is dict:
-                claim = a["evidence"].get("claim")
+            if type(a) is not dict:
+                malformed = True
+            kind, attestor = dict.get(a, "kind"), dict.get(a, "attestor")
+            claim = dict.get(a, "claim", dict.get(a, "evidence_claim"))
+            if claim is None and isinstance(dict.get(a, "evidence"), dict):
+                claim = dict.get(dict.get(a, "evidence"), "claim")
             # str type-check before set membership: unhashable kind
             # ([]/{}) is malformed, never a TypeError abort.
             if type(kind) is not str or kind not in _SAFEGUARD_KINDS \
@@ -905,27 +1164,25 @@ def _detect_attestation_conflict(attestations):
                     or type(claim) is not str or not claim.strip():
                 malformed = True
                 continue
-            parsed.append((kind, _id_key(attestor), claim))
+            m = _GENERAL_CLAIM.fullmatch(claim)
+            if not m:
+                continue
+            slot = by_key.setdefault((kind, m.group(1)), {
+                "true": set(), "false": set(),
+                "true_claim": None, "false_claim": None})
+            side = m.group(2)
+            slot[side].add(_id_key(attestor))
+            if slot[side + "_claim"] is None:
+                slot[side + "_claim"] = claim
+            atts_t, atts_f = slot["true"], slot["false"]
+            if atts_t and atts_f and not (len(atts_t) == 1
+                                          and atts_t == atts_f):
+                return [{"kind": "attestation",
+                         "attestation_kind": kind,
+                         "claims": [slot["true_claim"],
+                                    slot["false_claim"]]}], malformed
         except BaseException:
             malformed = True
-    parsed = list(dict.fromkeys(parsed))
-    by_key = {}
-    for kind, att, claim in parsed:
-        m = _GENERAL_CLAIM.fullmatch(claim)
-        if not m:
-            continue
-        slot = by_key.setdefault((kind, m.group(1)),
-                                 {"true": [], "false": []})
-        slot[m.group(2)].append((att, claim))
-    for (kind, _letter), slot in by_key.items():
-        trues, falses = slot["true"], slot["false"]
-        if not trues or not falses:
-            continue
-        atts_t = {a for a, _ in trues}
-        atts_f = {a for a, _ in falses}
-        if not (len(atts_t) == 1 and atts_t == atts_f):
-            return [{"kind": "attestation", "attestation_kind": kind,
-                     "claims": [trues[0][1], falses[0][1]]}], malformed
     return [], malformed
 
 def _detect_policy_effect_conflict(policy, effect):
@@ -936,10 +1193,10 @@ def _detect_policy_effect_conflict(policy, effect):
     if policy is None or effect is None:
         return [], True
     try:
-        claimed = _parse_rep(policy.get("claimed", policy)
-                             if type(policy) is dict else policy)
-        rep = _parse_rep(effect.get("rep", effect)
-                         if type(effect) is dict else effect)
+        claimed = _parse_rep(dict.get(policy, "claimed", policy)
+                             if isinstance(policy, dict) else policy)
+        rep = _parse_rep(dict.get(effect, "rep", effect)
+                         if isinstance(effect, dict) else effect)
     except BaseException:
         return [], True  # hostile dict: malformed, masks nothing
     if claimed is None or rep is None:
@@ -949,11 +1206,10 @@ def _detect_policy_effect_conflict(policy, effect):
                  "effect": rep}], False
     return [], False
 
-
 def _detect_all_conflicts_a61(evidence_items, structured_claims,
                               attestations, revisions, revisions_v2,
                               policy, effect, source_orgs,
-                              registry_malformed=False):
+                              registry_malformed=False, skip=()):
     """All six Lean sources in A61 order. Returns (found, malformed):
     every detector runs, so malformed input to one source never masks
     a valid conflict from another."""
@@ -961,13 +1217,15 @@ def _detect_all_conflicts_a61(evidence_items, structured_claims,
     # Each detector isolated: an exception/malformed input in one
     # source never aborts the others and never masks a valid
     # conflict. Conflict-first is absolute.
-    for fn, args in (
-            (_detect_revision_conflict, (revisions_v2, "revision_v2")),
-            (_detect_structured_conflict, (structured_claims,)),
-            (_detect_evidence_conflict, (evidence_items, source_orgs, registry_malformed)),
-            (_detect_attestation_conflict, (attestations,)),
-            (_detect_revision_conflict, (revisions, "revision_v1")),
-            (_detect_policy_effect_conflict, (policy, effect))):
+    for name, fn, args in (
+            ("revisions_v2", _detect_revision_conflict, (revisions_v2, "revision_v2")),
+            ("structured_claims", _detect_structured_conflict, (structured_claims,)),
+            ("evidence_items", _detect_evidence_conflict, (evidence_items, source_orgs, registry_malformed)),
+            ("attestations", _detect_attestation_conflict, (attestations,)),
+            ("revisions", _detect_revision_conflict, (revisions, "revision_v1")),
+            ("policy", _detect_policy_effect_conflict, (policy, effect))):
+        if name in skip:
+            continue  # snapshot placeholder: streaming re-scan decides
         try:
             hits, bad = fn(*args)
         except BaseException:
@@ -1121,25 +1379,30 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
     """
     try:
         # 0. Trust boundary: snapshot every channel into plain data
-        # first, per-channel budget, no caller methods invoked.
+        # first, per-channel node budget, no caller methods invoked.
+        # A channel over the snapshot budget is discarded whole
+        # (placeholder) and, if no conflict is found elsewhere,
+        # re-scanned streaming on the raw input below, so the copy
+        # budget can never mask a conflict (buddy Muse/Mistral
+        # @e8ef8ff). Soft-budget channels within the node budget
+        # are snapshotted complete and scanned complete.
+        _raw = {"items": items, "claims": claims,
+                "conflicts": conflicts, "bounds": bounds,
+                "evidence_items": evidence_items,
+                "structured_claims": structured_claims,
+                "attestations": attestations, "revisions": revisions,
+                "revisions_v2": revisions_v2, "policy": policy,
+                "effect": effect, "source_orgs": source_orgs}
         _snap_malformed = False
-        _snap_bad = {}
-        _snapped = {}
-        for _name, _val in (
-                ("items", items), ("claims", claims),
-                ("conflicts", conflicts), ("bounds", bounds),
-                ("evidence_items", evidence_items),
-                ("structured_claims", structured_claims),
-                ("attestations", attestations),
-                ("revisions", revisions),
-                ("revisions_v2", revisions_v2),
-                ("policy", policy), ("effect", effect),
-                ("source_orgs", source_orgs)):
+        _snap_bad, _snap_exceeded, _snapped = {}, {}, {}
+        for _name, _val in _raw.items():
             if _val is None:
                 _snapped[_name] = None
             else:
-                _snapped[_name], _bad = _snapshot(_val)
+                _budget = [0, False]
+                _snapped[_name], _bad = _snapshot(_val, _budget)
                 _snap_bad[_name] = _bad
+                _snap_exceeded[_name] = _budget[1]
                 _snap_malformed = _snap_malformed or _bad
         items, claims, conflicts = (_snapped["items"], _snapped["claims"],
                                     _snapped["conflicts"])
@@ -1151,11 +1414,20 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         policy, effect = _snapped["policy"], _snapped["effect"]
         source_orgs = _snapped["source_orgs"]
         if provenance is not None and not _is_provenance_graph(provenance):
-            provenance, _bad = _snapshot(provenance)
+            provenance, _bad = _snapshot(provenance, [0, False])
             _snap_malformed = _snap_malformed or _bad
         # 1. Conflict first, before any Pause (A6.1). Malformed
         # entries never mask a valid conflict; they are reported
-        # only when no conflict was found.
+        # only when no conflict was found. Evidence/policy are
+        # deferred to the streaming re-scan when the registry or
+        # policy/effect snapshot was discarded, since a placeholder
+        # registry could otherwise invent an entry-org conflict.
+        _skip = set()
+        if _snap_exceeded.get("evidence_items") or \
+                _snap_exceeded.get("source_orgs"):
+            _skip.add("evidence_items")
+        if _snap_exceeded.get("policy") or _snap_exceeded.get("effect"):
+            _skip.add("policy")
         try:
             found, malformed = _detect_conflict(claims, conflicts)
         except BaseException:
@@ -1163,10 +1435,50 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         det_found, det_malformed = _detect_all_conflicts_a61(
             evidence_items, structured_claims, attestations, revisions,
             revisions_v2, policy, effect, source_orgs,
-            registry_malformed=_snap_bad.get("source_orgs", False))
+            registry_malformed=_snap_bad.get("source_orgs", False),
+            skip=_skip)
         if det_found:
             found = (found or []) + det_found
         malformed = malformed or det_malformed or _snap_malformed
+        if not found and any(_snap_exceeded.get(_n) for _n in (
+                "claims", "conflicts", "evidence_items",
+                "structured_claims", "attestations", "revisions",
+                "revisions_v2", "policy", "effect", "source_orgs")):
+            # Streaming re-scan of budget-exceeded conflict channels
+            # on raw input: linear grouping/digest, early exit,
+            # underlying storage only. Budget PAUSEs only if this
+            # finds no conflict.
+            _stream = (
+                ("conflicts", _detect_explicit_conflicts,
+                 (_raw["conflicts"],)),
+                ("claims", _detect_generic_claims, (_raw["claims"],)),
+                ("revisions_v2", _detect_revision_conflict,
+                 (_raw["revisions_v2"], "revision_v2")),
+                ("structured_claims", _detect_structured_conflict,
+                 (_raw["structured_claims"],)),
+                ("evidence_items", _detect_evidence_conflict,
+                 (_raw["evidence_items"], _raw["source_orgs"], False)),
+                ("attestations", _detect_attestation_conflict,
+                 (_raw["attestations"],)),
+                ("revisions", _detect_revision_conflict,
+                 (_raw["revisions"], "revision_v1")),
+                ("policy", _detect_policy_effect_conflict,
+                 (_raw["policy"], _raw["effect"])))
+            for _name, _fn, _args in _stream:
+                _needed = _snap_exceeded.get(_name) or (
+                    _name == "evidence_items"
+                    and _snap_exceeded.get("source_orgs")) or (
+                    _name == "policy" and _snap_exceeded.get("effect"))
+                if not _needed:
+                    continue
+                try:
+                    _hits, _bad = _fn(*_args)
+                except BaseException:
+                    _hits, _bad = [], True
+                malformed = malformed or _bad
+                if _hits:
+                    found = _hits
+                    break
         if found:
             return {"decision": "CONFLICT", "stage": "conflict",
                     "reason": "contradictory claims / explicit conflict",

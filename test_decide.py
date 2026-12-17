@@ -1195,6 +1195,143 @@ def test_next_tuple_key_hash_and_budget_and_qualname():
     assert run(claims=[("A", S1("x")), ("A", S1("x"))])["decision"] == "HUMAN_REVIEW"
 
 
+def test_conflict_first_beyond_budgets():
+    # Buddy Muse / Mistral @e8ef8ff: conflict past the old 5000
+    # scan cap or inside a >1000-element container was masked as
+    # PAUSE. Conflict detection now scans all entries streaming/
+    # grouped, oversized values compare by digest; over-budget
+    # without conflict still PAUSEs (soft budget).
+    for n in (5000, 5001):
+        assert run(claims=[("A", 1)] * (n - 1)
+                   + [("A", 2)])["decision"] == "CONFLICT", n
+        assert run(evidence_items=[EV(i, "B is true", org=99)
+                                   for i in range(n - 1)]
+                   + [EV(999999, "B is false",
+                         org=100)])["decision"] == "CONFLICT", n
+        assert run(conflicts=[{"kind": "", "valid": False}] * (n - 1)
+                   + [{"kind": "policy"}])["decision"] == "CONFLICT", n
+        sc = [{"subject": "s%d" % i, "scope": "x", "start": 0,
+               "fin": 10, "kind": {"type": "bool", "predicate": "p",
+                                   "value": True}}
+              for i in range(n - 1)]
+        sc.append({"subject": "s0", "scope": "x", "start": 0,
+                   "fin": 10, "kind": {"type": "bool",
+                                       "predicate": "p",
+                                       "value": False}})
+        assert run(structured_claims=sc)["decision"] == "CONFLICT", n
+        att = [{"kind": "Review", "attestor": 1,
+                "claim": "A is true"}] * (n - 1)
+        att.append({"kind": "Review", "attestor": 2,
+                    "claim": "A is false"})
+        assert run(attestations=att)["decision"] == "CONFLICT", n
+        rev = [{"new_rep": {"constraint": "c", "value": 1}}] * (n - 1)
+        rev.append({"new_rep": {"constraint": "c", "value": 2}})
+        assert run(revisions_v2=rev)["decision"] == "CONFLICT", n
+    # Oversized generic containers, every type: differing values
+    # conflict at 1000 and 1001; identical 1001 PAUSEs (soft
+    # budget), identical 1000 delegates.
+    for n in (1000, 1001):
+        pairs = [
+            (list(range(n)), list(range(n - 1)) + [999999]),
+            (tuple(range(n)), tuple(range(n - 1)) + (999999,)),
+            ({i: i for i in range(n)},
+             {i: (999999 if i == n - 1 else i) for i in range(n)}),
+            (set(range(n)), set(range(n - 1)) | {999999}),
+            (frozenset(range(n)), frozenset(range(n - 1)) | {999999}),
+        ]
+        for a, b in pairs:
+            assert run(claims=[("A", a),
+                               ("A", b)])["decision"] == "CONFLICT", (n, type(a))
+        same = run(claims=[("A", list(range(n))),
+                           ("A", list(range(n)))])["decision"]
+        assert same == ("HUMAN_REVIEW" if n == 1000 else "PAUSE"), (n, same)
+    # Nested oversized container.
+    assert run(claims=[("A", [{"x": list(range(2000))}]),
+                       ("A", [{"x": list(range(1999)) + [9]}])]
+               )["decision"] == "CONFLICT"
+    # Beyond the snapshot node budget: streaming re-scan finds the
+    # conflict; identical oversized values PAUSE, never delegate.
+    assert run(claims=[("A", 1)] * 40000
+               + [("A", 2)])["decision"] == "CONFLICT"
+    assert run(claims=[("A", list(range(60000))),
+                       ("A", list(range(59999)) + [999999])]
+               )["decision"] == "CONFLICT"
+    assert run(claims=[("A", list(range(60000))),
+                       ("A", list(range(60000)))]
+               )["decision"] == "PAUSE"
+    # Shared DAG value: digest memoization keeps it linear;
+    # differing leaf conflicts, identical PAUSEs (copy budget).
+    def _dag(leaf, depth=20):
+        a = [leaf]
+        for _ in range(depth):
+            a = [a, a]
+        return a
+    assert run(claims=[("A", _dag(1)),
+                       ("A", _dag(2))])["decision"] == "CONFLICT"
+    assert run(claims=[("A", _dag(1)),
+                       ("A", _dag(1))])["decision"] == "PAUSE"
+    # Huge registry past snapshot budget: same-org mapping at the
+    # end must not invent an entry-org conflict; different-org
+    # mapping conflicts.
+    reg = {i: 99 for i in range(120000)}
+    reg[900001] = 99
+    reg[900002] = 99
+    ev = [EV(900001, "B is true", org=10),
+          EV(900002, "B is false", org=20)]
+    assert run(evidence_items=ev,
+               source_orgs=reg)["decision"] == "PAUSE"
+    reg[900002] = 100
+    assert run(evidence_items=ev,
+               source_orgs=reg)["decision"] == "CONFLICT"
+
+
+def test_structured_grouping_linear_and_equivalent():
+    # Grouping replaces pairwise scan (5000 unique claims took
+    # ~0.94s quadratic @e8ef8ff): equivalent semantics, fast.
+    import itertools as _it
+    import random as _random
+    import time as _time
+    from recovery_gate import (_parse_structured_claim,
+                               _structured_contradict,
+                               _structured_group_conflict)
+    rng = _random.Random(42)
+    for _trial in range(2000):
+        parsed = []
+        for _ in range(rng.randint(0, 12)):
+            kind = rng.choice([
+                {"type": "bool", "predicate": rng.choice(["p", "q"]),
+                 "value": rng.choice([True, False])},
+                {"type": "gt", "value": rng.randint(0, 5)},
+                {"type": "lt", "value": rng.randint(0, 5)}])
+            parsed.append(_parse_structured_claim({
+                "subject": rng.choice(["a", "b"]),
+                "scope": rng.choice(["x", "y"]),
+                "start": rng.randint(0, 10),
+                "fin": rng.randint(0, 10), "kind": kind}))
+        brute = any(_structured_contradict(a, b)
+                    for a, b in _it.combinations(parsed, 2))
+        grouped = _structured_group_conflict(
+            list(dict.fromkeys(parsed))) is not None
+        assert brute == grouped, parsed
+    for sc in (
+            [{"subject": "s%d" % i, "scope": "x", "start": 0,
+              "fin": 10, "kind": {"type": "bool", "predicate": "p",
+                                  "value": True}}
+             for i in range(5000)],
+            [{"subject": "s", "scope": "x", "start": i * 10,
+              "fin": i * 10 + 5,
+              "kind": {"type": "bool", "predicate": "p",
+                       "value": True}} for i in range(5000)]
+            + [{"subject": "s", "scope": "x", "start": 7, "fin": 8,
+                "kind": {"type": "bool", "predicate": "p",
+                         "value": False}}]):
+        t0 = _time.time()
+        r = run(structured_claims=sc)
+        elapsed = _time.time() - t0
+        assert r["decision"] == "PAUSE", r  # over soft budget, no conflict
+        assert elapsed < 0.5, elapsed
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

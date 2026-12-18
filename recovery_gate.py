@@ -207,6 +207,19 @@ def _type_tag(t):
     return "%s.%s#%x" % (t.__module__, t.__qualname__, id(t))
 
 
+def _actual_is(v, classes):
+    """issubclass(type(v), classes): actual-type subclass check.
+
+    isinstance(v, ...) consults a caller-defined __class__ property,
+    so hostile code runs during snapshot/detection and can side-effect
+    a later channel before it is copied (BROKE @efd54bc: extra claim
+    field cleared conflicts, CONFLICT -> HUMAN_REVIEW). type(v) is
+    the real class; subclass containers/scalars keep their existing
+    malformed/recovered disposition, spoofed __class__ is ignored.
+    """
+    return issubclass(type(v), classes)
+
+
 def _snapshot(v, _budget=None, _depth=0, _memo=None):
     """(plain_snapshot, malformed). Deep-copies exact containers;
     subclass containers are malformed and recovered from underlying
@@ -263,9 +276,9 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
         return v, len(v) > _MAX_STR
     if t is bytes:
         return v, len(v) > _MAX_BYTES
-    if isinstance(v, (list, tuple)):
+    if _actual_is(v, (list, tuple)):
         malformed = t not in (list, tuple)
-        is_list = isinstance(v, list)
+        is_list = _actual_is(v, list)
         try:
             n = list.__len__(v) if is_list else tuple.__len__(v)
             raw_iter = list.__iter__(v) if is_list else tuple.__iter__(v)
@@ -281,7 +294,7 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
             out.append(snap)
             malformed = malformed or bad
         return (out if is_list else tuple(out)), malformed
-    if isinstance(v, dict):
+    if _actual_is(v, dict):
         malformed = t is not dict
         try:
             n = dict.__len__(v)
@@ -379,9 +392,9 @@ def _snapshot(v, _budget=None, _depth=0, _memo=None):
                 _put(_make_key(kdigest, _type_tag(type(k))),
                      snap_val, id(k))
         return out, malformed
-    if isinstance(v, (set, frozenset)):
+    if _actual_is(v, (set, frozenset)):
         malformed = t not in (set, frozenset)
-        is_set = isinstance(v, set)
+        is_set = _actual_is(v, set)
         try:
             n = set.__len__(v) if is_set else frozenset.__len__(v)
             raw_iter = set.__iter__(v) if is_set else frozenset.__iter__(v)
@@ -457,7 +470,7 @@ def _json_plain(v, _depth=0, _state=None):
         return out
     if t in (set, frozenset):
         return [_json_plain(x, _depth + 1, _state) for x in list(v)[:_MAX_ENTRIES]]
-    if isinstance(v, type):
+    if _actual_is(v, type):
         return {"__type__": _type_tag(v)}
     # Subclass scalar: plain underlying value, tagged by type name.
     try:
@@ -471,7 +484,7 @@ def _is_num(v):
     """Finite number only: bool, NaN and +/-inf are malformed.
     Retained for anchor-window compatibility; decide() times are
     Lean Nat (int >= 0) via _valid_nat, so float times fail closed."""
-    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+    return (_actual_is(v, (int, float)) and not _actual_is(v, bool)
             and math.isfinite(v))
 
 
@@ -503,10 +516,10 @@ def _seq_entries(v):
         n = list.__len__(v) if type(v) is list else tuple.__len__(v)
         it = list.__iter__(v) if type(v) is list else tuple.__iter__(v)
         return it, n > _MAX_ENTRIES
-    if not isinstance(v, (list, tuple)):
+    if not _actual_is(v, (list, tuple)):
         return None, True
     try:
-        is_list = isinstance(v, list)
+        is_list = _actual_is(v, list)
         n = list.__len__(v) if is_list else tuple.__len__(v)
         it = list.__iter__(v) if is_list else tuple.__iter__(v)
     except BaseException:
@@ -590,15 +603,15 @@ def _container_kind(v):
             return None
         return (v.kind, list.__len__(v.elems),
                 list.__iter__(v.elems), False)
-    if isinstance(v, list):
+    if _actual_is(v, list):
         return "list", list.__len__(v), list.__iter__(v), t is not list
-    if isinstance(v, tuple):
+    if _actual_is(v, tuple):
         return "tuple", tuple.__len__(v), tuple.__iter__(v), t is not tuple
-    if isinstance(v, dict):
+    if _actual_is(v, dict):
         # A user dict shaped like the old set marker is just a dict.
         return "dict", dict.__len__(v), dict.items(v), t is not dict
-    if isinstance(v, (set, frozenset)):
-        is_set = isinstance(v, set)
+    if _actual_is(v, (set, frozenset)):
+        is_set = _actual_is(v, set)
         return ("set" if is_set else "frozenset",
                 set.__len__(v) if is_set else frozenset.__len__(v),
                 set.__iter__(v) if is_set else frozenset.__iter__(v),
@@ -865,7 +878,7 @@ def _plain_value(v, _depth=0, _memo=None, _state=None):
 def _dict_get(v, key, default=None):
     """dict.get via underlying storage: works for exact dicts and
     dict subclasses without invoking an overridden get()."""
-    if isinstance(v, dict):
+    if _actual_is(v, dict):
         return dict.get(v, key, default)
     return default
 
@@ -879,7 +892,7 @@ def _valid_conflict_entry(c, _memo=None):
     is not a conflict (Mistral: {"kind": "", "valid": False})."""
     if type(c) is str:
         return bool(c.strip())
-    if not isinstance(c, dict) or dict.__len__(c) == 0:
+    if not _actual_is(c, dict) or dict.__len__(c) == 0:
         return False
     try:
         for k, v in dict.items(c):
@@ -916,7 +929,7 @@ def _detect_explicit_conflicts(conflicts):
     memo = {}
     for c in entries:
         try:
-            if isinstance(c, dict) and type(c) is not dict:
+            if _actual_is(c, dict) and type(c) is not dict:
                 malformed = True
             if _valid_conflict_entry(c, memo):
                 # Sanitize evidence: never retain hostile objects
@@ -944,7 +957,7 @@ def _detect_generic_claims(claims):
     seen, memo = {}, {}
     for c in entries:
         try:
-            if isinstance(c, dict):
+            if _actual_is(c, dict):
                 if type(c) is not dict:
                     malformed = True
                 if "value" not in dict.keys(c):
@@ -952,10 +965,10 @@ def _detect_generic_claims(claims):
                     continue
                 subject = dict.get(c, "subject")
                 value = dict.get(c, "value")
-            elif isinstance(c, (list, tuple)):
+            elif _actual_is(c, (list, tuple)):
                 if type(c) not in (list, tuple):
                     malformed = True
-                is_list = isinstance(c, list)
+                is_list = _actual_is(c, list)
                 n = list.__len__(c) if is_list else tuple.__len__(c)
                 if n != 2:
                     malformed = True
@@ -1066,14 +1079,14 @@ def _parse_rep(v):
     """Representation3 / ClaimedReality: {"constraint": str, "value": Nat}
     (also claimedConstraint/claimedValue keys, or a 2-tuple).
     Subclass containers read via underlying storage."""
-    if isinstance(v, (list, tuple)):
-        is_list = isinstance(v, list)
+    if _actual_is(v, (list, tuple)):
+        is_list = _actual_is(v, list)
         n = list.__len__(v) if is_list else tuple.__len__(v)
         if n != 2:
             return None
         get = list.__getitem__ if is_list else tuple.__getitem__
         constraint, value = get(v, 0), get(v, 1)
-    elif isinstance(v, dict):
+    elif _actual_is(v, dict):
         constraint = dict.get(v, "constraint",
                               dict.get(v, "claimedConstraint"))
         value = dict.get(v, "value", dict.get(v, "claimedValue"))
@@ -1099,7 +1112,7 @@ def _detect_revision_conflict(revisions, kind):
     for r in entries:
         try:
             rep = None
-            if isinstance(r, dict):
+            if _actual_is(r, dict):
                 if type(r) is not dict:
                     malformed = True
                 rep = _parse_rep(dict.get(r, "new_rep",
@@ -1115,7 +1128,7 @@ def _detect_revision_conflict(revisions, kind):
     return [], malformed
 
 def _parse_structured_claim(c):
-    if not isinstance(c, dict):
+    if not _actual_is(c, dict):
         return None
     subject, scope = dict.get(c, "subject"), dict.get(c, "scope")
     start, fin = dict.get(c, "start"), dict.get(c, "fin")
@@ -1125,7 +1138,7 @@ def _parse_structured_claim(c):
         return None
     if not _valid_nat(start) or not _valid_nat(fin):  # inverted interval allowed: Lean overlap a.start<=b.fin && b.start<=a.fin decides
         return None
-    if not isinstance(kind, dict):
+    if not _actual_is(kind, dict):
         return None
     ktype = dict.get(kind, "type")
     if type(ktype) is not str:
@@ -1257,7 +1270,7 @@ def _detect_structured_conflict(structured_claims):
     parsed, seen, next_check = [], set(), 1024
     for c in entries:
         try:
-            if isinstance(c, dict) and type(c) is not dict:
+            if _actual_is(c, dict) and type(c) is not dict:
                 malformed = True
             p = _parse_structured_claim(c)
         except BaseException:
@@ -1308,13 +1321,13 @@ def _detect_evidence_conflict(evidence_items, source_orgs, registry_malformed=Fa
     registry_broken = False
     registry_supplied = source_orgs is not None
     if registry_supplied:
-        if not isinstance(source_orgs, dict):
+        if not _actual_is(source_orgs, dict):
             malformed = True
             registry_supplied = False
             registry_broken = True
             source_orgs = None
         items_iter, items_malformed = iter(()), False
-        if isinstance(source_orgs, dict):
+        if _actual_is(source_orgs, dict):
             if dict.__len__(source_orgs) == 0:
                 registry_supplied = False  # {} = no registry supplied
             else:
@@ -1370,7 +1383,7 @@ def _detect_evidence_conflict(evidence_items, source_orgs, registry_malformed=Fa
         entry-org view for earlier pairs, rechecked by caller."""
         nonlocal malformed
         try:
-            if not isinstance(e, dict):
+            if not _actual_is(e, dict):
                 malformed = True
                 return None
             if type(e) is not dict:
@@ -1459,14 +1472,14 @@ def _detect_attestation_conflict(attestations):
     by_key = {}
     for a in entries:
         try:
-            if not isinstance(a, dict):
+            if not _actual_is(a, dict):
                 malformed = True
                 continue
             if type(a) is not dict:
                 malformed = True
             kind, attestor = dict.get(a, "kind"), dict.get(a, "attestor")
             claim = dict.get(a, "claim", dict.get(a, "evidence_claim"))
-            if claim is None and isinstance(dict.get(a, "evidence"), dict):
+            if claim is None and _actual_is(dict.get(a, "evidence"), dict):
                 claim = dict.get(dict.get(a, "evidence"), "claim")
             # str type-check before set membership: unhashable kind
             # ([]/{}) is malformed, never a TypeError abort.
@@ -1505,9 +1518,9 @@ def _detect_policy_effect_conflict(policy, effect):
         return [], True
     try:
         claimed = _parse_rep(dict.get(policy, "claimed", policy)
-                             if isinstance(policy, dict) else policy)
+                             if _actual_is(policy, dict) else policy)
         rep = _parse_rep(dict.get(effect, "rep", effect)
-                         if isinstance(effect, dict) else effect)
+                         if _actual_is(effect, dict) else effect)
     except BaseException:
         return [], True  # hostile dict: malformed, masks nothing
     if claimed is None or rep is None:

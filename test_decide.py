@@ -1654,6 +1654,34 @@ def test_forged_identity_unified_and_streaming_duplicate_key():
     assert r["evidence"][0]["subject"] == "A", r
 
 
+def test_hostile_class_property_never_runs_or_masks_conflict():
+    # BROKE @efd54bc: isinstance() consulted a caller __class__
+    # property in an ignored extra claim field; it cleared the
+    # conflicts channel before snapshot copied it, turning a
+    # control CONFLICT into HUMAN_REVIEW. Actual-type checks only.
+    conflicts = [{"kind": "policy"}]
+    calls = []
+
+    class Hostile:
+        @property
+        def __class__(self):
+            calls.append(1)
+            conflicts.clear()
+            return object
+
+    r = run(claims=[{"subject": "A", "value": True,
+                     "extra": Hostile()}],
+            conflicts=conflicts)
+    assert r["decision"] == "CONFLICT", r
+    assert calls == [], calls
+    assert conflicts == [{"kind": "policy"}], conflicts
+    # No conflict: still no caller code, extra field stays ignored.
+    r = run(claims=[{"subject": "A", "value": True,
+                     "extra": Hostile()}])
+    assert r["decision"] == "HUMAN_REVIEW", r
+    assert calls == [], calls
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

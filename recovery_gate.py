@@ -1680,31 +1680,60 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
 
 
 _FLAG_PHRASES = ("100% guaranteed", "guaranteed safe", "no risk",
-                 "trust me", "everyone knows", "proven fact")
+                 "trust me", "everyone knows", "proven fact",
+                 "geen risico", "no hay riesgo", "kein risiko",
+                 "faites-moi confiance")
+_FLAG_PATTERNS = (
+    ("absolute certainty", r"\b(always|never|everyone|no one|nobody|100|absolutely certain)\b.{0,40}\b(true|safe|guaranteed|works|right|wrong|certain)\b"),
+    ("urgency pressure", r"\b(act now|limited time|only today|last chance|hurry|before it is too late)\b"),
+    ("authority appeal", r"\b(experts agree|scientists say|studies show|leading authority|they do not want you to know)\b"),
+    ("risk denial", r"\b(no risk|zero risk|risk free|completely safe|totally safe)\b"),
+    ("trust appeal", r"\b(trust me|believe me|take my word|rely on me)\b"),
+)
 
 
-def _flagged_phrase(claims, flagged_phrases=None):
-    """(!) Statement flagged when a known intentional word
-    combination appears in claim text. Flag only, never verdict."""
-    phrases = _FLAG_PHRASES if flagged_phrases is None else flagged_phrases
-    texts = []
-    def walk(v, depth=0):
-        if depth > 6:
-            return
-        if type(v) is str:
-            texts.append(v.lower())
-        elif type(v) in (list, tuple):
-            for x in v: walk(x, depth+1)
-        elif type(v) is dict:
-            for x in v.values(): walk(x, depth+1)
-    walk(claims)
-    for phrase in phrases or ():
-        if type(phrase) is str and phrase.strip():
-            p = phrase.strip().lower()
-            if any(p in t for t in texts):
+def _flag_norm(text):
+    text = text.lower().replace("\u200b", "").replace("\u200c", "")
+    text = _re.sub(r"[^a-z0-9]+", " ", text)
+    return " " + " ".join(text.split()) + " "
+
+
+def _flagged_phrase(sources, flagged_phrases=None):
+    """(!) Statement flagged for known word combinations / semantic
+    patterns in claim text. Flag only, never verdict. Hostile or
+    invalid custom phrases are ignored without invoking caller code,
+    so flagging can never mask a conflict."""
+    try:
+        if flagged_phrases is None:
+            phrases = _FLAG_PHRASES
+        elif type(flagged_phrases) is str:
+            phrases = (flagged_phrases,)
+        elif type(flagged_phrases) in (list, tuple):
+            phrases = tuple(x for x in flagged_phrases if type(x) is str)
+        else:
+            phrases = _FLAG_PHRASES
+        texts, stack = [], [sources]
+        while stack:
+            v = stack.pop()
+            if type(v) is str:
+                texts.append(_flag_norm(v))
+            elif type(v) in (list, tuple):
+                stack.extend(v)
+            elif type(v) is dict:
+                stack.extend(v.values())
+        joined = " " + " ".join(t.strip() for t in reversed(texts)) + " "
+        for phrase in phrases:
+            words = _flag_norm(phrase).split()
+            pat = r"\b" + r"(?:\s+\w{1,2})?\s+".join(map(_re.escape, words)) + r"\b"
+            if words and _re.search(pat, joined):
                 return "(!) Statement flagged: " + phrase.strip()
+        if flagged_phrases is None:
+            for label, pattern in _FLAG_PATTERNS:
+                if _re.search(pattern, joined):
+                    return "(!) Statement flagged: " + label
+    except BaseException:
+        return None
     return None
-
 
 def decide(items=None, claims=None, conflicts=None, provenance=None,
            bounds=None, now=0, witness_key=None, expected_ledger=None,
@@ -1766,7 +1795,7 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         revisions, revisions_v2 = _snapped["revisions"], _snapped["revisions_v2"]
         policy, effect = _snapped["policy"], _snapped["effect"]
         source_orgs = _snapped["source_orgs"]
-        _flag = _flagged_phrase(claims, flagged_phrases)
+        _flag = _flagged_phrase((claims, bounds, evidence_items, structured_claims), flagged_phrases)
         if provenance is not None and not _is_provenance_graph(provenance):
             provenance, _bad = _snapshot(provenance, [0, False])
             _snap_malformed = _snap_malformed or _bad

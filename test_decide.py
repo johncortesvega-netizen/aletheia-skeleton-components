@@ -1687,6 +1687,19 @@ def test_known_word_combination_is_flagged():
     r = run(claims=[("Trust me, this is 100% guaranteed", True)])
     assert r["flag"].startswith("(!) Statement flagged"), r
     assert run()["flag"] is None
+    class RaiseIter:
+        def __bool__(self): raise RuntimeError("hostile")
+        def __iter__(self): raise RuntimeError("hostile")
+    r = run(conflicts=[{"kind": "policy"}], flagged_phrases=RaiseIter())
+    assert r["decision"] == "CONFLICT", r
+    for txt in ("no  risk", "no-risk", "no, risk", "geen risico",
+                "Act now before it is too late", "rely on me"):
+        assert run(claims=[("A", txt)])["flag"], txt
+    assert run(claims=[("A", "no"), ("B", "risk")])["flag"]
+    assert run(evidence_items=[{"source": "s", "claim": "no risk",
+                                "time": 0, "org": "o"}])["flag"]
+    r = run(claims=[("buy now please", True)], flagged_phrases="buy now")
+    assert r["flag"] == "(!) Statement flagged: buy now", r
     r = run(claims=[("buy now please", True)],
             flagged_phrases=["buy now"])
     assert r["flag"] == "(!) Statement flagged: buy now", r

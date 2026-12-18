@@ -1678,15 +1678,43 @@ def _bound_full_ok(bounds, now, witness_key, expected_ledger):
     return True
 
 
+
+_FLAG_PHRASES = ("100% guaranteed", "guaranteed safe", "no risk",
+                 "trust me", "everyone knows", "proven fact")
+
+
+def _flagged_phrase(claims, flagged_phrases=None):
+    """(!) Statement flagged when a known intentional word
+    combination appears in claim text. Flag only, never verdict."""
+    phrases = _FLAG_PHRASES if flagged_phrases is None else flagged_phrases
+    texts = []
+    def walk(v, depth=0):
+        if depth > 6:
+            return
+        if type(v) is str:
+            texts.append(v.lower())
+        elif type(v) in (list, tuple):
+            for x in v: walk(x, depth+1)
+        elif type(v) is dict:
+            for x in v.values(): walk(x, depth+1)
+    walk(claims)
+    for phrase in phrases or ():
+        if type(phrase) is str and phrase.strip():
+            p = phrase.strip().lower()
+            if any(p in t for t in texts):
+                return "(!) Statement flagged: " + phrase.strip()
+    return None
+
+
 def decide(items=None, claims=None, conflicts=None, provenance=None,
            bounds=None, now=0, witness_key=None, expected_ledger=None,
            evidence_items=None, structured_claims=None, attestations=None,
            revisions=None, revisions_v2=None, policy=None, effect=None,
-           source_orgs=None):
+           source_orgs=None, flagged_phrases=None):
     """Unified decision, Lean A64 order. Never raises, never auto-approves.
 
-    Returns {"decision": "CONFLICT"|"PAUSE"|"HUMAN_REVIEW",
-             "stage": ..., "reason": ..., "evidence": ...}
+    Returns {"flag": _flag, "decision": "CONFLICT"|"PAUSE"|"HUMAN_REVIEW",
+             "flag": _flag or None, "stage": ..., "reason": ..., "evidence": ...}
 
     1. Conflict: explicit conflicts, same claim subject with
        different values, or any of the six Lean A61 detector sources
@@ -1701,6 +1729,7 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
        verified when present -> else PAUSE.
     5. Delegate: HUMAN_REVIEW (Lean: Neutral; divergence by design).
     """
+    _flag = None
     try:
         # 0. Trust boundary: snapshot every channel into plain data
         # first, per-channel node budget, no caller methods invoked.
@@ -1737,6 +1766,7 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
         revisions, revisions_v2 = _snapped["revisions"], _snapped["revisions_v2"]
         policy, effect = _snapped["policy"], _snapped["effect"]
         source_orgs = _snapped["source_orgs"]
+        _flag = _flagged_phrase(claims, flagged_phrases)
         if provenance is not None and not _is_provenance_graph(provenance):
             provenance, _bad = _snapshot(provenance, [0, False])
             _snap_malformed = _snap_malformed or _bad
@@ -1804,15 +1834,15 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
                     found = _hits
                     break
         if found:
-            return {"decision": "CONFLICT", "stage": "conflict",
+            return {"flag": _flag, "decision": "CONFLICT", "stage": "conflict",
                     "reason": "contradictory claims / explicit conflict",
                     "evidence": _json_plain(found)}
         if malformed:
-            return {"decision": "PAUSE", "stage": "malformed",
+            return {"flag": _flag, "decision": "PAUSE", "stage": "malformed",
                     "reason": "malformed claims/conflicts/detector inputs",
                     "evidence": None}
         if not _valid_nat(now):
-            return {"decision": "PAUSE", "stage": "malformed",
+            return {"flag": _flag, "decision": "PAUSE", "stage": "malformed",
                     "reason": "now must be a Nat (int >= 0)",
                     "evidence": None}
         # 2. Mandatory non-empty (A6.2). Items must each be a
@@ -1834,27 +1864,27 @@ def decide(items=None, claims=None, conflicts=None, provenance=None,
             # satisfied, provenance-full stage rejects it.
             prov_present = provenance is not None
         if not items_ok or not bounds_l or not prov_present:
-            return {"decision": "PAUSE", "stage": "mandatory",
+            return {"flag": _flag, "decision": "PAUSE", "stage": "mandatory",
                     "reason": "items (non-empty strings), provenance "
                               "and bounds must be non-empty",
                     "evidence": None}
         # 3. Provenance full validation (A6.4).
         if not _provenance_full_ok(provenance, now):
-            return {"decision": "PAUSE", "stage": "provenance",
+            return {"flag": _flag, "decision": "PAUSE", "stage": "provenance",
                     "reason": "provenance not fully valid "
                               "(auth hash/method, time <= now)",
                     "evidence": None}
         # 4. Bound full validation (A6.3).
         if not _bound_full_ok(bounds, now, witness_key, expected_ledger):
-            return {"decision": "PAUSE", "stage": "bound",
+            return {"flag": _flag, "decision": "PAUSE", "stage": "bound",
                     "reason": "bound attestation not fully valid "
                               "(kind/claim match, time window, "
                               "attestor != claimant, anchor)",
                     "evidence": None}
         # 5. Delegate: human decides. Never Neutral, never auto-approve.
-        return {"decision": "HUMAN_REVIEW", "stage": "delegate",
+        return {"flag": _flag, "decision": "HUMAN_REVIEW", "stage": "delegate",
                 "reason": "all stages passed; human review required",
                 "evidence": None}
     except BaseException:
-        return {"decision": "PAUSE", "stage": "malformed",
+        return {"flag": _flag, "decision": "PAUSE", "stage": "malformed",
                 "reason": "malformed input", "evidence": None}

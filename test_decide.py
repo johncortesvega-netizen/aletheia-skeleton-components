@@ -1682,10 +1682,20 @@ def test_hostile_class_property_never_runs_or_masks_conflict():
     assert calls == [], calls
 
 
+
+def test_known_word_combination_is_flagged():
+    r = run(claims=[("Trust me, this is 100% guaranteed", True)])
+    assert r["flag"].startswith("(!) Statement flagged"), r
+    assert run()["flag"] is None
+    r = run(claims=[("buy now please", True)],
+            flagged_phrases=["buy now"])
+    assert r["flag"] == "(!) Statement flagged: buy now", r
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:
         fn()
         print("PASS", fn.__name__)
     print(f"{len(fns)}/{len(fns)} decide tests passed")
+
 

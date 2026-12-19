@@ -1,8 +1,8 @@
 """Rebound Puzzle: prove the path, not just the answer.
 
-D5 alignment (2026-12-19): POOL expanded to the 14 checks (the original 8
-are kept as-is; the six D5 names are added alongside the existing names).
-"Confidence Change" is deliberately excluded — it measures a feeling, not evidence.
+D5 alignment (2026-12-19): POOL expanded to 14 entries. Legacy names
+are kept as-is; the six D5 names are added alongside them.
+"Confidence Change" is deliberately excluded from the pool.
 """
 import random
 POOL=["source_match","description_match","timestamp","provenance_trace","independent_evidence","contradiction_search","failed_read","permission_scope","correspondence_check","observation_exposure","claim_drift","correspondence_output","coherence","friction_event"]

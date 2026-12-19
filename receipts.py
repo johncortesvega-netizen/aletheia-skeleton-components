@@ -179,28 +179,25 @@ def legacy_to_envelope(record):
     so those gaps are reported explicitly rather than invented.
     Raises ValueError if record is not a dict.
     """
-    if not isinstance(record, dict):
+    snap = _plain_json(record)
+    if type(snap) is not dict:
         raise ValueError("record must be a dict")
-    payload = record.get("payload")
-    if isinstance(payload, dict):
-        payload = dict(payload)
-    elif isinstance(payload, list):
-        payload = list(payload)
+    payload = snap.get("payload")
     return {
-        "sequence": record.get("n"),
-        "action_taken": {"verb": record.get("what")},
+        "sequence": snap.get("n"),
+        "action_taken": {"verb": snap.get("what")},
         "actor_or_component": {
-            "name": record.get("by"),
+            "name": snap.get("by"),
             "authenticated": False,
             "authentication_status": "unauthenticated",
         },
         "timestamp_window": {
-            "observed_at": record.get("when"),
+            "observed_at": snap.get("when"),
             "uncertainty": "UNDECLARED",
         },
         "legacy_payload": payload,
-        "prev_receipt_hash": record.get("prev"),
-        "receipt_hash_candidate": record.get("hash"),
+        "prev_receipt_hash": snap.get("prev"),
+        "receipt_hash_candidate": snap.get("hash"),
         "gaps": [
             "MISSING_RECEIPT_ID",
             "MISSING_RECEIPT_TYPE",

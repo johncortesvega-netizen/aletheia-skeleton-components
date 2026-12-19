@@ -60,4 +60,44 @@ def test_next10():
     assert tether("math")!=tether("logic")
     m=Memory(); m.store("canon","x",1.0); m.decay(); assert "canon" in m.items
     assert label("machine_checked")=="PROVEN"
+        # BROKE adapter / floor / rebound regressions.
+    import math
+    from floor_scaling import required as floor_required
+    for bad in (math.nan, math.inf, -math.inf, -1, True, "100"):
+        try:
+            floor_required(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("floor_required did not raise for bad input")
+    assert solve([], []) is False
+    assert solve(["not_in_pool"], ["not_in_pool"]) is False
+    try:
+        challenge(1, 0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("challenge(1, 0) did not raise")
+    from receipts import legacy_to_envelope
+    class Evil(dict):
+        def get(self, *args, **kwargs):
+            raise AssertionError("Evil.get must not be called")
+    try:
+        legacy_to_envelope(Evil(n=1, what="x", by="y", when="z", payload={}, prev=None, hash="h"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("legacy_to_envelope accepted Evil dict subclass")
+    record = {"n": 1, "what": "x", "by": "y", "when": "z", "payload": {"nested": {"x": 1}}, "prev": None, "hash": "h"}
+    envelope = legacy_to_envelope(record)
+    record["payload"]["nested"]["x"] = 999
+    assert envelope["legacy_payload"]["nested"]["x"] == 1
+    envelope["legacy_payload"]["nested"]["x"] = 555
+    assert record["payload"]["nested"]["x"] == 999
+    try:
+        legacy_to_envelope({"n": 1, "what": "x", "by": "y", "when": "z", "payload": {"x": math.nan}, "prev": None, "hash": "h"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("legacy_to_envelope accepted NaN payload")
     print("NEXT 10 TESTS PASS")

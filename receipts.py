@@ -168,3 +168,43 @@ class Ledger:
             return self.verify_prefix(expected_head, expected_len)
         except BaseException:
             return False
+
+
+def legacy_to_envelope(record):
+    """Read-only D5 adapter: legacy receipt record -> envelope view.
+
+    Does not mutate the record or any ledger, does not verify the
+    hash chain, and does not authenticate the actor. Legacy records
+    carry no receipt id, receipt type, rule version, or signature,
+    so those gaps are reported explicitly rather than invented.
+    Raises ValueError if record is not a dict.
+    """
+    if not isinstance(record, dict):
+        raise ValueError("record must be a dict")
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        payload = dict(payload)
+    elif isinstance(payload, list):
+        payload = list(payload)
+    return {
+        "sequence": record.get("n"),
+        "action_taken": {"verb": record.get("what")},
+        "actor_or_component": {
+            "name": record.get("by"),
+            "authenticated": False,
+            "authentication_status": "unauthenticated",
+        },
+        "timestamp_window": {
+            "observed_at": record.get("when"),
+            "uncertainty": "UNDECLARED",
+        },
+        "legacy_payload": payload,
+        "prev_receipt_hash": record.get("prev"),
+        "receipt_hash_candidate": record.get("hash"),
+        "gaps": [
+            "MISSING_RECEIPT_ID",
+            "MISSING_RECEIPT_TYPE",
+            "MISSING_RULE_VERSION",
+            "MISSING_SIGNATURE",
+        ],
+    }

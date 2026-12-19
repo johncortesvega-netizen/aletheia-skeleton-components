@@ -26,7 +26,9 @@ def test_modules():
     assert due("RHYTHM",0,90000) and not due("HORIZON",0,90000)
     assert probe("x")["value_sent"] is None and interpret(["ping"])["verdict"] is None
     assert compare({"a":100.0,"b":100.2})["anomaly"] is False
-    assert required(50)==(1,1,"basic approval") and required(200_000_000)[0]==3
+    assert required(50)==(1,1,"basic approval") and required(200_000_000)[0]==5
+    assert required(50_000_000)[0]==4
+    assert required(150_000_000)[0]>required(50_000_000)[0]
     print("ALL MODULE TESTS PASS")
 
 def test_more():
